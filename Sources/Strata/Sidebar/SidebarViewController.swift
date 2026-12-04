@@ -57,7 +57,7 @@ final class SidebarViewController: NSViewController {
     private var applyingCollapsed = false
     private var suppressSelection = false
     private var current: SidebarTarget?
-    private var chosenRow: (section: String, target: SidebarTarget)?
+    private var chosenRow: (group: String, target: SidebarTarget)?
     /// Whether the current drag may go on the Trash, worked out once per drag.
     private var trashVerdict: (drag: Int, operation: NSDragOperation)?
     private var sectionDrop: (drag: Int, order: [String])?
@@ -151,20 +151,25 @@ final class SidebarViewController: NSViewController {
                                                object: services.volumeEjector)
         preferences.notifications.addObserver(self, selector: #selector(collapsedSectionsChanged(_:)), name: .sidebarSectionsCollapsed, object: nil)
         preferences.notifications.addObserver(self, selector: #selector(sectionOrderChanged), name: .sidebarSectionOrderChanged, object: preferences)
+        for name in [Notification.Name.sidebarHiddenChanged, .sidebarDevicesChanged] {
+            preferences.notifications.addObserver(self, selector: #selector(sidebarLayoutChanged(_:)), name: name, object: preferences)
+        }
         for name in [Notification.Name.trashChanged, .operationLogChanged, NSApplication.didBecomeActiveNotification] {
             NotificationCenter.default.addObserver(self, selector: #selector(trashMayHaveChanged), name: name, object: nil)
         }
     }
 
+    @objc private func sidebarLayoutChanged(_ notification: Notification) { reload() }
+
     func reload() {
-        let favorites = [SidebarItem(title: String(localized: "Recents", comment: "Sidebar item: recently used files"), target: .recents, symbol: "clock")]
-            + Places.favorites(preferences: preferences, checks: services.places).map(SidebarItem.init)
+        let recents = SidebarItem(title: String(localized: "Recents", comment: "Sidebar item: recently used files"), target: .recents,
+                                 symbol: "clock", hideKey: SidebarItem.recentsKey)
+        let favorites = [recents] + Places.favorites(preferences: preferences, checks: services.places).map { SidebarItem($0) }
         let pinned = Set(favorites.compactMap(\.url?.path))
         displaySections([
             SidebarSection(id: "favorites", title: String(localized: "Favorites", comment: "Sidebar section title"), items: favorites),
             workspacesSection(), searchesSection(), frequentSection(besides: pinned), insightsSection(),
-            locationsSection(besides: pinned), serversSection(), tagsSection(),
-        ]) {
+        ] + locationSections(besides: pinned) + [serversSection(), tagsSection()]) {
             if let current { highlight(current) }
         }
     }
@@ -180,7 +185,8 @@ final class SidebarViewController: NSViewController {
         let wasSuppressed = suppressSelection
         suppressSelection = true
         defer { suppressSelection = wasSuppressed }
-        layout = SidebarSectionLayout(defaults, saved: preferences.sidebarSectionOrder)
+        layout = SidebarSectionLayout(defaults, saved: preferences.sidebarSectionOrder, hiddenSectionIDs: preferences.hiddenSidebarSections,
+                                      hiddenItemKeys: preferences.hiddenSidebarItems)
         applyingCollapsed = true
         outline.reloadData()
         applyingCollapsed = false
@@ -217,26 +223,33 @@ final class SidebarViewController: NSViewController {
 
     private func insightsSection() -> SidebarSection {
         SidebarSection(id: "insights", title: String(localized: "Insights", comment: "Sidebar section title: Large Files and Duplicates"), items: [
-            SidebarItem(title: String(localized: "Large Files", comment: "Sidebar item"), target: .largeFiles, symbol: "externaldrive.badge.exclamationmark"),
-            SidebarItem(title: String(localized: "Duplicates", comment: "Sidebar item: identical files"), target: .duplicates, symbol: "square.on.square"),
+            SidebarItem(title: String(localized: "Large Files", comment: "Sidebar item"), target: .largeFiles,
+                        symbol: "externaldrive.badge.exclamationmark", hideKey: SidebarItem.largeFilesKey),
+            SidebarItem(title: String(localized: "Duplicates", comment: "Sidebar item: identical files"), target: .duplicates,
+                        symbol: "square.on.square", hideKey: SidebarItem.duplicatesKey),
         ])
     }
 
-    /// Disks, cloud folders that aren't favorites (`pinned`), Containers while an engine (Docker Desktop, OrbStack…)
-    /// runs, like a disk, and the Trash.
-    private func locationsSection(besides pinned: Set<String>) -> SidebarSection {
+    /// Mounted disks belong to exactly one section. Cloud folders, Containers and the Trash stay in Locations.
+    private func locationSections(besides pinned: Set<String>) -> [SidebarSection] {
+        let disks = services.places.snapshot.volumes.map { SidebarItem($0, kind: .disk) }
+        let separate = preferences.sidebarSeparatesDevices
+        let devices = SidebarSection(id: SidebarSection.devicesID, title: String(localized: "Devices", comment: "Sidebar section title: disks"),
+                                    items: separate ? disks : [], isEnabled: separate)
         let containers = services.containerStore.engine.map { engine -> SidebarItem in
             let item = SidebarItem(title: String(localized: "Containers", comment: "Sidebar section title: Docker containers"), target: .containers,
-                                   symbol: "shippingbox")
+                                   symbol: "shippingbox", hideKey: SidebarItem.containersKey)
             item.help = engine.name
             return item
         }
         let cloud = cloudFolders.filter { !pinned.contains($0.url.lexicallyStandardized.path) }.map {
-            SidebarItem(Place(title: $0.title, url: $0.url, symbol: "icloud"))
+            SidebarItem(Place(title: $0.title, url: $0.url, symbol: "icloud"), kind: .cloudFolder)
         }
-        return SidebarSection(id: "locations", title: String(localized: "Locations", comment: "Sidebar section title: disks and the Trash"),
-                              items: services.places.snapshot.volumes.map(SidebarItem.init) + cloud + [containers].compactMap { $0 }
-            + [SidebarItem(title: String(localized: "Trash", comment: "Sidebar item: the Trash"), target: .folder(Trash.home), symbol: trashSymbol)])
+        let trash = SidebarItem(title: String(localized: "Trash", comment: "Sidebar item: the Trash"), target: .folder(Trash.home),
+                                symbol: trashSymbol, hideKey: SidebarItem.hideKey(forFolder: Trash.home))
+        let locations = SidebarSection(id: SidebarSection.locationsID, title: String(localized: "Locations", comment: "Sidebar section title: disks and the Trash"),
+                                      items: (separate ? [] : disks) + cloud + [containers].compactMap { $0 } + [trash])
+        return [devices, locations]
     }
 
     /// Servers you've connected to: an SFTP server or a bucket each, green while connected.
@@ -261,7 +274,7 @@ final class SidebarViewController: NSViewController {
             item.tagName = tag.name
             return item
         }
-        tags.append(SidebarItem(title: String(localized: "All Tags…"), target: .tags, symbol: "tag"))
+        tags.append(SidebarItem(title: String(localized: "All Tags…"), target: .tags, symbol: "tag", hideKey: SidebarItem.allTagsKey))
         return SidebarSection(id: "tags", title: String(localized: "Tags", comment: "Sidebar section title: Finder tags"), items: Array(tags))
     }
 
@@ -301,11 +314,8 @@ final class SidebarViewController: NSViewController {
     func highlight(_ target: SidebarTarget?) {
         current = target
         if case .folder(let url)? = target { tree.reveal(url) } else { tree.reveal(nil) }
-        let preferred = chosenRow.flatMap { chosen in
-            matches(chosen.target, target) ? sections.first { $0.id == chosen.section } : nil
-        }
-        let row = preferred.flatMap { matchingRow(for: target, in: $0) }
-            ?? sections.lazy.compactMap { self.matchingRow(for: target, in: $0) }.first
+        let preferred = chosenRow.flatMap { matches($0.target, target) ? $0.group : nil }
+        let row = preferred.flatMap { matchingRow(for: target, inGroup: $0) } ?? matchingRow(for: target)
         let wasSuppressed = suppressSelection
         suppressSelection = true
         defer { suppressSelection = wasSuppressed }
@@ -320,10 +330,13 @@ final class SidebarViewController: NSViewController {
         }
     }
 
-    private func matchingRow(for target: SidebarTarget?, in section: SidebarSection) -> Int? {
-        for item in section.items where matches(item.target, target) {
-            let row = outline.row(forItem: item)
-            if row >= 0 { return row }
+    private func matchingRow(for target: SidebarTarget?, inGroup group: String? = nil) -> Int? {
+        for section in sections {
+            for item in section.items where matches(item.target, target) {
+                if let group, item.selectionGroup(in: section) != group { continue }
+                let row = outline.row(forItem: item)
+                if row >= 0 { return row }
+            }
         }
         return nil
     }
@@ -478,7 +491,7 @@ extension SidebarViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
         guard !suppressSelection, let item = outline.item(atRow: outline.selectedRow) as? SidebarItem else { return }
         if case .workspace = item.target { return }
         if let section = sections.first(where: { $0.items.contains { $0 === item } }) {
-            chosenRow = (section.id, item.target)
+            chosenRow = (item.selectionGroup(in: section), item.target)
         }
         onSelect?(item.target)
     }
@@ -513,11 +526,14 @@ extension SidebarViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
         return !isFavorite(item)
     }
 
+    /// The rows ahead of the favorite folders: Recents, while it's shown.
+    private var rowsBeforeFavoriteFolders: Int { favoritesSection?.items.first?.target == .recents ? 1 : 0 }
+
     /// Where between the favorites a drop lands (Recents stays first), or nil when it isn't between them.
     private func favoriteIndex(_ item: Any?, _ childIndex: Int) -> Int? {
-        guard let section = item as? SidebarSection, section === favoritesSection, childIndex != NSOutlineViewDropOnItemIndex
+        guard let section = item as? SidebarSection, section === favoritesSection, (0...section.items.count).contains(childIndex)
         else { return nil }
-        return max(0, childIndex - 1)
+        return max(0, childIndex - rowsBeforeFavoriteFolders)
     }
 
     // Folders dropped between favorites are added there; files dropped on a location move or copy with Finder's rules
@@ -547,7 +563,7 @@ extension SidebarViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
             // Reordering only: retarget a drop anywhere else in Favorites to just below its first row.
             if let favorite = item as? SidebarItem, isFavorite(favorite),
                let row = favoritesSection?.items.firstIndex(where: { $0 === favorite }) {
-                outlineView.setDropItem(favoritesSection, dropChildIndex: max(1, row))
+                outlineView.setDropItem(favoritesSection, dropChildIndex: max(rowsBeforeFavoriteFolders, row))
                 return .move
             }
             return []

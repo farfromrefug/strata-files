@@ -24,10 +24,13 @@ final class IndependentEnvironment {
          folderSizes: @escaping FolderSizer.Reader = FolderSizer.measureFolder,
          indexedFolders: (home: URL, applications: URL)? = nil,
          readPlaces: @escaping PlaceChecks.Read = PlaceChecks.read,
+         containerStore: ContainerStore = ContainerStore(),
+         cloudFolders: @escaping @Sendable () async -> [CloudFolder] = { [] },
          unmount: @escaping VolumeEjector.Unmount = VolumeEjector.refuseToUnmount,
          ejectPatience: @escaping VolumeEjector.Patience = VolumeEjector.waitBeforeGivingUp,
          ejectFailed: @escaping VolumeEjector.Report = { _, _ in },
          workspaceNotifications: NotificationCenter = NotificationCenter(), homeFolder: URL = Places.home,
+         git: GitStatusStore? = nil,
          showSetting: @escaping @MainActor (SettingID) -> Void = { _ in },
          showSettingsPage: @escaping @MainActor (SettingsPage) -> Void = { _ in }) throws {
         state = try TestTree()
@@ -53,9 +56,9 @@ final class IndependentEnvironment {
         services = BrowserServices.isolated(preferences: preferences, storage: storage, credentials: credentials,
             connector: RemoteConnector { _, _ in throw RemoteError.unknownServer },
             clipboard: Clipboard(pasteboard: .withUniqueName(), notifications: NotificationCenter()), containers: containers,
-            directories: directories, mediaDetailsReader: mediaDetailsReader, folderSizes: folderSizes,
+            containerStore: containerStore, directories: directories, mediaDetailsReader: mediaDetailsReader, folderSizes: folderSizes,
             readPlaces: readPlaces, unmount: unmount, ejectPatience: ejectPatience, ejectFailed: ejectFailed,
-            workspaceNotifications: workspaceNotifications, homeFolder: homeFolder, makeIndex: makeIndex,
+            workspaceNotifications: workspaceNotifications, homeFolder: homeFolder, cloudFolders: cloudFolders, git: git, makeIndex: makeIndex,
             showSetting: showSetting, showSettingsPage: showSettingsPage)
     }
 

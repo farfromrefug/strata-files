@@ -44,6 +44,7 @@ nonisolated package struct IndexRefreshPass {
 
     package func covers(_ path: String) -> Bool {
         // Failed reads remain eligible, including events whose unknown children resolve to an ancestor.
+        guard !deepRoots.isEmpty else { return false }
         guard failureAncestors[path] == nil else { return false }
         var covered = false
         var ancestor = path
@@ -89,6 +90,10 @@ nonisolated package struct IndexReconciler: @unchecked Sendable {
     private struct PrefetchedFolder: Sendable {
         let error: Int32
         let listing: FolderListing?
+
+        static func result(for path: String, status: Int32, items: [ScannedItem], names: [UInt8]) -> Self {
+            Self(error: status, listing: status == 0 ? FolderListing(items: items, names: names, path: path) : nil)
+        }
     }
 
     private static let prefetchBatchLimit = 256
@@ -196,7 +201,7 @@ nonisolated package struct IndexReconciler: @unchecked Sendable {
                                          inFlightCancelled: inout OSAllocatedUnfairLock<Bool>?) {
         let foldersToRead = selectPrefetchCandidates(from: work, rootID: rootID, rootNames: rootNames,
                                                      pass: pass, excluding: prefetched)
-        let workers = min(foldersToRead.count, max(1, IndexScanner.performanceCores))
+        let workers = min(foldersToRead.count, IndexScanner.maintenanceReaders)
         guard foldersToRead.count >= 4, workers >= 2 else { return }
         let results = OSAllocatedUnfairLock(initialState: [PrefetchedFolder?](repeating: nil, count: foldersToRead.count))
         let batchCancelled = OSAllocatedUnfairLock(initialState: false)
@@ -217,7 +222,7 @@ nonisolated package struct IndexReconciler: @unchecked Sendable {
         window.append(current)
 
         let foldersToRead = selectPrefetchCandidates(from: window, rootID: rootID, rootNames: rootNames, pass: pass)
-        let workers = min(foldersToRead.count, max(1, IndexScanner.performanceCores))
+        let workers = min(foldersToRead.count, IndexScanner.maintenanceReaders)
         guard foldersToRead.count >= 2, workers >= 2 else { return }
         let results = OSAllocatedUnfairLock(initialState: [PrefetchedFolder?](repeating: nil, count: foldersToRead.count))
         let batchCancelled = OSAllocatedUnfairLock(initialState: false)
@@ -275,16 +280,44 @@ nonisolated package struct IndexReconciler: @unchecked Sendable {
                                    results: OSAllocatedUnfairLock<[PrefetchedFolder?]>,
                                    batchCancelled: OSAllocatedUnfairLock<Bool>) {
         BulkDirectoryReader.readBatch(
-            foldersToRead, workers: workers, group: group,
+            foldersToRead, workers: workers, qos: .utility, group: group,
             path: { $0.path }, read: { [reads] path, items, names, shouldStop in
                 reads.read(path, items: &items, names: &names, shouldStop: shouldStop)
             },
             shouldStop: shouldStopRefresh,
             results: results, cancelled: batchCancelled
         ) { folder, error, items, names in
-            let listing = error == 0 ? FolderListing(items: items, names: names, path: folder.path) : nil
-            return PrefetchedFolder(error: error, listing: listing)
+            PrefetchedFolder.result(for: folder.path, status: error, items: items, names: names)
         }
+    }
+
+    /// Reconcile one bounded set of independent listings. The cursor will visit any new
+    /// directories at their appended IDs, so a newly discovered tree cannot monopolize this batch.
+    func repair(_ batch: IndexRepair.Batch, in store: IndexStore, config: IndexConfig,
+                pass: inout IndexRefreshPass) -> Int {
+        let folders = batch.folders
+        guard !folders.isEmpty else { return batch.end }
+        let listings = reads.readFolders(folders.map(\.path), shouldStop: shouldStopRefresh)
+        for (folder, result) in zip(folders, listings) {
+            guard !stopForQuit(&pass) else { return Int(folder.id) }
+            let listing = PrefetchedFolder.result(for: folder.path, status: result.status, items: result.items, names: result.names)
+            let changes = readFolder(folder.id, folder.path, prefetched: listing, allPathsChanged: pass.changes == .all,
+                                     in: store, config: config, pass: &pass)
+            if let changes { pass.changes.formUnion(changes.paths) }
+            if pass.interrupted { return Int(folder.id) }
+            if changes == nil {
+                // Keep the last known contents of an inaccessible directory and avoid opening
+                // its descendants through paths we could not verify.
+                let becameUnread = store.write { storage in
+                    guard storage.flags[Int(folder.id)] & IndexStore.Flag.unreadDirectory == 0 else { return false }
+                    storage.flags[Int(folder.id)] |= IndexStore.Flag.unreadDirectory
+                    storage.refreshAllocationKnown(from: folder.id)
+                    return true
+                }
+                if becameUnread { pass.changes.insert(folder.path, descendants: false) }
+            }
+        }
+        return batch.end
     }
 
     private func readFolder(_ id: Int32, _ path: String, selectedNames: Set<String>? = nil,
@@ -418,6 +451,14 @@ nonisolated package struct IndexReconciler: @unchecked Sendable {
 
     /// The folder is gone: it leaves the index. Whether it was there to leave.
     private static func removeGone(_ id: Int32, from store: inout IndexStore.Storage) -> Bool {
+        if store.parent[Int(id)] < 0 {
+            let children = store.children(of: id)
+            let wasRead = store.flags[Int(id)] & IndexStore.Flag.unreadDirectory == 0
+            store.removeChildren(children, of: id)
+            store.flags[Int(id)] |= IndexStore.Flag.unreadDirectory
+            store.refreshAllocationKnown(from: id)
+            return wasRead || !children.isEmpty
+        }
         let existed = store.flags[Int(id)] & IndexStore.Flag.deleted == 0
         store.remove(id)
         return existed
@@ -493,6 +534,7 @@ nonisolated package struct IndexReconciler: @unchecked Sendable {
         let swapped = store.fileKey[Int(old)] != 0 && item.fileKey != 0 && store.fileKey[Int(old)] != item.fileKey
         let flagsChanged = (inheritedHidden || item.isHidden) != (flags & IndexStore.Flag.hidden != 0)
             || item.isSymlink != (flags & IndexStore.Flag.symlink != 0)
+            || item.isMountPoint != (flags & IndexStore.Flag.mountPoint != 0)
         return store.isDirectory(old) != item.isDirectory || noiseChanged || swapped || flagsChanged
     }
 

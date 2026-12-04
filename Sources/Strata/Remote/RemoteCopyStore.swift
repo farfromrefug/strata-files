@@ -52,8 +52,14 @@ package nonisolated struct RemoteCopyStore: Sendable {
     package func displayPath(_ url: URL) -> String? {
         guard let (server, top) = server(containing: url), let path = RemoteCopies.remotePath(of: url, top: top) else { return nil }
         switch server.kind {
+        case .ftp:
+            var endpoint = server
+            endpoint.path = path
+            return endpoint.address
         case .sftp: return "\(server.user.map { $0 + "@" } ?? "")\(server.host):\(path)"
-        case .s3: return "s3://\(server.bucket ?? "")\(path == "/" ? "" : path)"
+        case .s3:
+            if server.browsesBuckets { return path == "/" ? server.address : "s3://" + path.dropFirst() }
+            return "s3://\(server.bucket ?? "")\(path == "/" ? "" : path)"
         }
     }
 

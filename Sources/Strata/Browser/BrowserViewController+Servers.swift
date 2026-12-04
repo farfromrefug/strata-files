@@ -15,11 +15,42 @@ extension BrowserViewController: BrowserCommandContext {
         targetDirectory.flatMap { services.remote.copies.server(containing: $0)?.server.kind }
     }
 
+    var isAtBucketDirectory: Bool {
+        guard let target = targetDirectory, let (server, top) = services.remote.copies.server(containing: target) else { return false }
+        return server.browsesBuckets && target.lexicallyStandardized == top
+    }
+
     var commandWindow: NSWindow? { viewIfLoaded?.window }
 
     /// Open in Terminal on an SFTP server, in the folder selected or the one shown.
     func openTerminalOnServer() -> Bool {
         let selected = selectedEntries
         return serverCommands.openTerminal(in: selected.count == 1 && selected[0].isFolder ? selected[0].url : targetDirectory)
+    }
+}
+
+extension BrowserViewController {
+    @objc func editRemoteFile(_ sender: Any?) {
+        guard PaneCommandAvailability.answer(for: #selector(editRemoteFile(_:)), represented: nil, in: self).isEnabled,
+              let entry = selectedEntries.first, let (server, top) = services.remote.copies.server(containing: entry.url),
+              server.kind == .sftp, let path = RemoteCopies.remotePath(of: entry.url, top: top),
+              let window = viewIfLoaded?.window, window.attachedSheet == nil else { return }
+        let target = (sender as? NSMenuItem)?.representedObject as? SelectionTarget ?? SelectionTarget(browser: self, urls: [entry.url])
+        guard target.matches(self) else { return }
+        let url = entry.url
+        let current = { [weak self, weak window] in
+            guard let self, let window, viewIfLoaded?.window === window, target.matches(self) else { return false }
+            return services.remote.copies.server(containing: url)?.server == server
+        }
+        let picker = NSOpenPanel()
+        picker.allowedContentTypes = [.applicationBundle]
+        picker.canChooseDirectories = false
+        picker.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        picker.prompt = String(localized: "Open With")
+        picker.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let app = picker.url, let self, current() else { return }
+            cancelEditorPreparation?()
+            cancelEditorPreparation = services.remoteEditors.open(server: server, path: path, editor: app, origin: current)
+        }
     }
 }

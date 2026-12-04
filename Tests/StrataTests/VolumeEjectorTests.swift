@@ -169,6 +169,53 @@ private actor DiskList {
         #expect(decided("/Volumes/a 1", refused: refused) == a1)
     }
 
+    /// A drive plugged in over USB or Thunderbolt that calls itself neither removable nor ejectable, only not
+    /// internal, can be ejected, as in Finder; the startup disk and a second internal disk can't.
+    @Test func anExternalDiskCanBeEjectedEvenWhenItSaysItIsNeitherRemovableNorEjectable() {
+        func kind(root: Bool = false, local: Bool? = true, isInside: Bool?, removable: Bool? = false,
+                  ejectable: Bool? = false) -> VolumeKind {
+            VolumeKind(isRootFileSystem: root, isLocal: local, isInternal: isInside, isRemovable: removable,
+                       isEjectable: ejectable)
+        }
+        let volume = URL(filePath: "/Volumes/Example", directoryHint: .isDirectory)
+        let external = kind(isInside: false)
+        #expect(external.canEject(at: volume))
+        #expect(external.symbol == "externaldrive")
+
+        let startup = kind(root: true, isInside: true)
+        #expect(!startup.canEject(at: volume))
+        #expect(startup.symbol == "internaldrive")
+
+        let secondInternal = kind(isInside: true)
+        #expect(!secondInternal.canEject(at: volume))
+        #expect(secondInternal.symbol == "internaldrive")
+
+        let unknown = kind(isInside: nil)
+        #expect(!unknown.canEject(at: volume))
+
+        let card = kind(isInside: true, removable: true)
+        #expect(card.canEject(at: volume))
+        let image = kind(isInside: nil, ejectable: true)
+        #expect(image.canEject(at: volume))
+        #expect(image.symbol == "externaldrive")
+
+        let share = kind(local: false, isInside: nil, removable: nil, ejectable: nil)
+        #expect(share.canEject(at: volume))
+        #expect(share.symbol == "network")
+        #expect(!kind(root: true, isInside: false).canEject(at: volume))
+    }
+
+    @Test func theStartupMountNeverOffersEjectWhenVolumeMetadataIsIncomplete() {
+        let root = URL(filePath: "/", directoryHint: .isDirectory)
+        let external = URL(filePath: "/Volumes/External", directoryHint: .isDirectory)
+        for rootFlag: Bool? in [nil, false] {
+            let disk = VolumeKind(isRootFileSystem: rootFlag, isLocal: true, isInternal: false,
+                                  isRemovable: false, isEjectable: false)
+            #expect(!disk.canEject(at: root))
+            #expect(disk.canEject(at: external))
+        }
+    }
+
     @Test func aLocationIsOnADiskOnlyByWholePathComponents() {
         let a = URL(filePath: "/Volumes/a/", directoryHint: .isDirectory)
         for inside in ["/Volumes/a", "/Volumes/a/", "/Volumes/a/folder", "/Volumes/a/folder/deeper"] {

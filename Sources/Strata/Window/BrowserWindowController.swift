@@ -15,6 +15,19 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
     static let largeFilesQuery = "kind:file size:>500mb"
     private static let defaultContentSize = NSSize(width: 1240, height: 780)
 
+    private var transfersPanel: TransfersPanel?
+
+    @objc func showTransfers(_ sender: Any?) {
+        guard !isClosed else { return }
+        if transfersPanel == nil {
+            transfersPanel = TransfersPanel(queue: services.transfers, reveal: { [weak self] job in
+                self?.navigate(to: job.destination, select: job.createdItems.last)
+            }, closed: { [weak self] in self?.transfersPanel = nil })
+        }
+        transfersPanel?.showWindow(sender)
+    }
+
+    private weak var selectedFilesSheet: SelectedFilesController?
     let imageComparison = ImageComparisonPanel()
     let services: BrowserServices
     private(set) lazy var navigationGestures = BrowserNavigation(owner: self)
@@ -120,6 +133,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         NotificationCenter.default.addObserver(self, selector: #selector(indexChanged), name: .indexDidChange, object: services.index)
         NotificationCenter.default.addObserver(self, selector: #selector(indexSwitched), name: .indexDidSwitch, object: services.index)
         NotificationCenter.default.addObserver(self, selector: #selector(gitStatusChanged), name: .gitStatusDidChange, object: services.git)
+        NotificationCenter.default.addObserver(self, selector: #selector(gitIntegrationChanged), name: .gitIntegrationDidChange, object: services.git)
         NotificationCenter.default.addObserver(self, selector: #selector(folderNamesRead), name: .folderNamesRead,
                                                object: services.folderNames)
         services.preferences.notifications.addObserver(self, selector: #selector(sidebarModePrefChanged), name: .prefsChanged, object: nil)
@@ -230,7 +244,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
             closing.stopBackgroundWork()
             split.panes.remove(closing.host)
             panes.removeAll { $0 === closing }
-            imageComparison.close()
+            invalidateComparisonsIfNeeded()
         } else {
             let second = Pane(location: url ?? pane.location, services: services)
             configure(second)
@@ -274,7 +288,20 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         imageComparison.show(pair, from: browser.focusView, services: services)
     }
 
-    func invalidateImageComparisonIfNeeded() {
+    @objc func compareSelectedFiles(_ sender: Any?) {
+        guard !isClosed, let window, window.attachedSheet == nil, let pair = SelectedFilePair(panes: panes) else { return }
+        if let captured = (sender as? NSMenuItem)?.representedObject as? SelectedFilePair, captured != pair { return }
+        let sheet = SelectedFilesController(pair: pair, preferences: services.preferences)
+        selectedFilesSheet = sheet
+        contentViewController?.presentAsSheet(sheet)
+    }
+
+    func invalidateComparisonsIfNeeded() {
+        if let sheet = selectedFilesSheet, sheet.pair != SelectedFilePair(panes: panes) {
+            sheet.stop()
+            sheet.dismiss(nil)
+            selectedFilesSheet = nil
+        }
         guard let pair = imageComparison.pair, pair != ImageComparisonPanel.Pair(panes: panes) else { return }
         imageComparison.close()
     }
@@ -777,6 +804,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        transfersPanel?.close()
+        transfersPanel = nil
+        selectedFilesSheet?.stop()
         imageComparison.close()
         guard !isClosed else { return }
         services.windowSession.windowWillClose(self)
@@ -823,6 +853,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
     @objc private func gitStatusChanged(_ notification: Notification) {
         updateGitChrome()
         split.inspector.gitStatusChanged(notification)
+    }
+
+    @objc private func gitIntegrationChanged() {
+        updateGitChrome()
+        split.inspector.gitIntegrationChanged()
     }
 
     /// Branch pill after the repository's crumb: from the last status, or straight from HEAD until it arrives.
@@ -877,14 +912,14 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
 
     func refreshStatus() {
         guard !isClosed else { return }
-        var status = browser.statusText
+        var status = browser.footer
         if case .scanning(let items) = services.index.phase {
-            status += (status.isEmpty ? "" : "  ·  ") + String(localized: "Indexing \(items) items…", comment: "plural")
+            status.details += (status.details.isEmpty ? "" : "  ·  ") + String(localized: "Indexing \(items) items…", comment: "plural")
         }
         split.status.show(status, for: isDualPane ? nil : browser)
         // Two panes: each shows its own counts under its list; the shared bar would sit across both.
         split.status.isHidden = isDualPane
-        for p in panes { p.host.setStatus(isDualPane ? p.browser.statusText : nil) }
+        for p in panes { p.host.setStatus(isDualPane ? p.browser.footer : nil) }
     }
 
     private func refreshInspector() {
@@ -934,6 +969,8 @@ extension BrowserWindowController: NSMenuItemValidation {
             return true
         case #selector(focusOtherPane(_:)):
             return isDualPane
+        case #selector(compareSelectedFiles(_:)):
+            return !isClosed && window?.attachedSheet == nil && SelectedFilePair(panes: panes) != nil
         case #selector(compareImages(_:)):
             return !isClosed && window?.attachedSheet == nil && ImageComparisonPanel.Pair(panes: panes) != nil
         case #selector(compareWithOtherPane(_:)):

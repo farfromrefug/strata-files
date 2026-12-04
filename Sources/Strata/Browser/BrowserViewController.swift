@@ -18,6 +18,7 @@ protocol BrowserViewControllerDelegate: AnyObject {
     /// An archive is being unpacked to browse (nil when done); `stop` cancels it.
     func browser(_ browser: BrowserViewController, openingArchive archive: URL?, stop: (() -> Void)?)
     func browser(_ browser: BrowserViewController, reveal url: URL)
+    func browserOpenEnclosingFolder(_ browser: BrowserViewController) -> Bool
 }
 
 extension NSUserInterfaceItemIdentifier {
@@ -122,6 +123,7 @@ final class BrowserViewController: NSViewController {
     private(set) lazy var fetches = PaneFetches(services: services, revision: { [weak self] in self?.navigationRevision },
                                                 window: { [weak self] in self?.viewIfLoaded?.window })
     /// Bumped whenever this pane changes folder, column location or results context.
+    var cancelEditorPreparation: (() -> Void)?
     private(set) var navigationRevision = 0
     /// The latest asynchronous file or server command started by this pane.
     var commandWork: Task<Void, Never>?
@@ -236,6 +238,7 @@ final class BrowserViewController: NSViewController {
         services.clipboard.notifications.addObserver(self, selector: #selector(clipboardChanged), name: .clipboardChanged, object: services.clipboard)
         NotificationCenter.default.addObserver(self, selector: #selector(indexChanged), name: .indexDidChange, object: services.index)
         NotificationCenter.default.addObserver(self, selector: #selector(gitStatusChanged), name: .gitStatusDidChange, object: services.git)
+        NotificationCenter.default.addObserver(self, selector: #selector(gitIntegrationChanged), name: .gitIntegrationDidChange, object: services.git)
         NotificationCenter.default.addObserver(self, selector: #selector(tagsChanged), name: .tagsChanged, object: services.tags)
         NotificationCenter.default.addObserver(self, selector: #selector(containerFilesFetched(_:)), name: .containerFilesFetched, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(containersChanged), name: .containersChanged, object: services.containerStore)
@@ -318,6 +321,7 @@ final class BrowserViewController: NSViewController {
         ov.onBackspace = { [weak self] in self?.handle(.backspace) ?? false }
         ov.onEscape = { [weak self] in self?.handle(.escape) ?? false }
         ov.onReturn = { [weak self] in _ = self?.handle(.returnKey) }
+        ov.onBackgroundDoubleClick = { [weak self] in self?.backgroundDoubleClicked() ?? false }
         ov.onNameClick = { [weak self] row in
             guard let self, let node = outlineView.item(atRow: row) as? FileNode, node.groupTitle == nil else { return }
             renameClicked(node.url)
@@ -690,6 +694,8 @@ final class BrowserViewController: NSViewController {
     func ordered(_ a: FileEntry, _ b: FileEntry) -> Bool { ordering.ordered(a, b) }
 
     func noteNavigationContextChanged() {
+        cancelEditorPreparation?()
+        cancelEditorPreparation = nil
         navigationRevision += 1
         services.previews.invalidate(owner: self)
         fetches.cancelAction()
@@ -911,8 +917,8 @@ final class BrowserViewController: NSViewController {
         if scroll, let first = indexes.first { outlineView.scrollRowToVisible(first) }
     }
 
-    var statusText: String {
-        guard isLoaded, loadError == nil || loading.hasPartialListing else { return "" }
+    var footer: BrowserFooter {
+        guard isLoaded, loadError == nil || loading.hasPartialListing else { return BrowserFooter() }
         var parts: [String]
         if isShowingResults {
             parts = results.status(shown: filter.isEmpty ? nodes.count : rows.count)
@@ -933,10 +939,11 @@ final class BrowserViewController: NSViewController {
                 ? String(localized: "\(selected.count) selected, \(Format.bytes(known.saturatingSum))", comment: "plural")
                 : String(localized: "\(selected.count) selected", comment: "plural"))
         }
+        var footer = BrowserFooter(details: parts.joined(separator: "  ·  "))
         if let volumeSpace, !isShowingResults {
-            parts.append(String(localized: "\(Format.bytes(volumeSpace.free)) free", comment: "Status bar: physically free space on the folder’s disk"))
+            footer.capacity = String(localized: "\(Format.bytes(volumeSpace.free)) free", comment: "Status bar: physically free space on the folder’s disk")
         }
-        return parts.joined(separator: "  ·  ")
+        return footer
     }
 
     var volumeSpaceDescription: String? {

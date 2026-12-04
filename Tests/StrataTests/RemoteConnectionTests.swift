@@ -355,6 +355,29 @@ struct RemoteConnectionTests {
         #expect(await environment.factory.calls.isEmpty)
         #expect(environment.store.servers.isEmpty && environment.store.secrets.isEmpty && environment.copies.discards.isEmpty)
     }
+    @Test func savedFTPPasswordStaysWithItsUserHostPortAndProtection() async throws {
+        let saved = try RemoteServer.ftpProfile(address: "user@fixture.invalid:21", protection: .explicit,
+                                               name: "Fixture", start: "/", editing: nil)
+        let environment = Environment([saved], secrets: [saved.id: "Saved"])
+        var host = saved, user = saved, port = saved, plain = saved
+        host.host = "other.invalid"
+        user.user = "anonymous"
+        port.port = 2121
+        plain.ftpProtection = .plain
+        for change in [host, user, port, plain] {
+            let refused = environment.connections.connect(change)
+            await #expect(throws: (any Error).self) { try await refused.value }
+        }
+        #expect(await environment.factory.calls.isEmpty)
+        let updated = environment.connections.connect(port, secret: "Reentered")
+        await environment.factory.waitForCalls(1)
+        let backend = Backend()
+        await environment.factory.finish(0, backend)
+        #expect(try await updated.value == port)
+        #expect(backend.lists == ["/"] && environment.store.secrets == [port.id: "Reentered"])
+        await environment.sessions.disconnect(port.id)
+    }
+
     private func views<T: NSView>(_ view: NSView, of type: T.Type) -> [T] {
         (view as? T).map { [$0] } ?? view.subviews.flatMap { views($0, of: type) }
     }
@@ -364,7 +387,7 @@ struct RemoteConnectionTests {
         let settings = ServerConnectionSettings(preferences: try Prefs.isolated())
         let original = s3(), environment = Environment([original], secrets: [original.id: "Saved"])
         let sheet = ConnectToServerController(editing: original, settings: settings, mounts: ServerMountSession(mounter: .live), connections: environment.connections, sshHosts: { [] })
-        let secret = try #require(views(sheet.view, of: NSSecureTextField.self).first)
+        let secret = try #require(views(sheet.view, of: NSSecureTextField.self).first { !$0.isHiddenOrHasHiddenAncestor })
         let buttons = views(sheet.view, of: NSButton.self)
         let connect = try #require(buttons.first { $0.action == NSSelectorFromString("connect:") })
         let cancel = try #require(buttons.first { $0.action == NSSelectorFromString("cancel:") })
@@ -394,6 +417,23 @@ struct RemoteConnectionTests {
         withExtendedLifetime((sheet, settings)) {}
     }
 
+    @Test func editingAnOutdatedProfileCannotRestoreItOrReplaceNewerSettings() async throws {
+        let settings = ServerConnectionSettings(preferences: try Prefs.isolated())
+        let original = try RemoteServer.sftp(from: "fixture.invalid").get()
+        let environment = Environment([original])
+        let sheet = ConnectToServerController(editing: original, settings: settings, mounts: ServerMountSession(mounter: .live),
+                                              connections: environment.connections, sshHosts: { [] })
+        let connect = try #require(views(sheet.view, of: NSButton.self).first { $0.action == NSSelectorFromString("connect:") })
+        var renamed = original
+        renamed.name = "New name"
+        for current in [[renamed], []] {
+            environment.store.servers = current
+            #expect(connect.sendAction(connect.action, to: connect.target))
+            #expect(sheet.connecting == nil && environment.store.servers == current)
+        }
+        #expect(await environment.factory.calls.isEmpty)
+    }
+
     @Test func releasingTheNativeSheetCancelsItsPrivateConnection() async throws {
         _ = NSApplication.shared
         let settings = ServerConnectionSettings(preferences: try Prefs.isolated())
@@ -416,6 +456,31 @@ struct RemoteConnectionTests {
         #expect(environment.store.servers == [original] && environment.store.saves.isEmpty)
         #expect(!(await environment.sessions.isConnected(original.id)))
         withExtendedLifetime(settings) {}
+    }
+
+    @Test func lateCredentialLookupCannotDisplaceANewerVerifiedAttempt() async throws {
+        let saved = s3(), environment = Environment([saved], secrets: [saved.id: "Working"])
+        let held = PreviewReadGate<String?>()
+        let store = environment.store.catalog
+        let catalog = RemoteConnectionCatalog(servers: store.servers, secret: { proposed in
+            if proposed.name == "First" { return try? await held.read() }
+            return await store.secret(proposed)
+        }, save: store.save)
+        let connections = RemoteConnections(catalog: catalog, sessions: environment.sessions, connector: environment.factory.connector,
+                                            discard: { _ in }, disconnected: { _ in })
+        var first = saved
+        first.name = "First"
+        let old = connections.connect(first)
+        await held.waitUntilStarted()
+        let latest = connections.connect(saved)
+        await environment.factory.waitForCalls(1)
+        #expect(old.isCancelled && !latest.isCancelled)
+        held.finish(.success("Old"))
+        await #expect(throws: CancellationError.self) { try await old.value }
+        await environment.factory.finish(0, Backend())
+        #expect(try await latest.value == saved)
+        #expect(await environment.factory.calls == [.init(server: saved, secret: "Working")])
+        await environment.sessions.disconnect(saved.id)
     }
 
     @Test func invalidRequestsDoNotCancelAnAlreadyValidAttempt() async throws {

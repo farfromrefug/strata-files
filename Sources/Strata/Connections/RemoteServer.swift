@@ -2,10 +2,9 @@ import Foundation
 import StrataModel
 import StrataSupport
 
-/// A server you browse in Strata: an SFTP host (through your Mac's own `ssh`) or an S3 bucket. Saved without secrets:
-/// SSH logs in with your keys, agent or a password typed when asked; an S3 secret key lives in your keychain.
+/// A saved SFTP, S3 or FTP connection. Keychain credentials are stored separately from this definition.
 package nonisolated struct RemoteServer: Codable, Equatable, Hashable, Sendable, Identifiable {
-    package enum Kind: String, Codable, Sendable { case sftp, s3 }
+    package enum Kind: String, Codable, Sendable { case sftp, s3, ftp }
 
     /// Stable: names the server's folder in Strata's caches and its keychain item.
     package var id: String
@@ -21,6 +20,17 @@ package nonisolated struct RemoteServer: Codable, Equatable, Hashable, Sendable,
     package var path: String?
     /// S3: the bucket, its region and the access key's ID (the secret is in the keychain).
     package var bucket: String?
+    package enum FTPProtection: String, Codable, Sendable, CaseIterable {
+        case explicit, implicit, plain
+        package var scheme: String {
+            switch self { case .explicit: "ftpes"; case .implicit: "ftps"; case .plain: "ftp" }
+        }
+        package var defaultPort: Int { self == .implicit ? 990 : 21 }
+    }
+    package var ftpProtection: FTPProtection?
+    package var usesKeychain: Bool { kind != .sftp }
+    package var needsPassword: Bool { kind == .s3 || (kind == .ftp && (user ?? "anonymous").lowercased() != "anonymous") }
+
     package var region: String?
     package var accessKeyID: String?
     /// S3: addresses the bucket as endpoint/bucket rather than bucket.endpoint (MinIO and most S3-compatible services).
@@ -28,7 +38,7 @@ package nonisolated struct RemoteServer: Codable, Equatable, Hashable, Sendable,
 
     package init(id: String, kind: Kind, name: String, host: String, user: String? = nil, port: Int? = nil,
                  path: String? = nil, bucket: String? = nil, region: String? = nil, accessKeyID: String? = nil,
-                 pathStyle: Bool? = nil) {
+                 pathStyle: Bool? = nil, ftpProtection: FTPProtection? = nil) {
         self.id = id
         self.kind = kind
         self.name = name
@@ -40,22 +50,26 @@ package nonisolated struct RemoteServer: Codable, Equatable, Hashable, Sendable,
         self.region = region
         self.accessKeyID = accessKeyID
         self.pathStyle = pathStyle
+        self.ftpProtection = ftpProtection
     }
 
     /// "sftp://deploy@web-1:2222/srv/app" or "s3://bucket", for display and recents (never with a secret).
     package var address: String {
         switch kind {
-        case .sftp:
-            var text = "sftp://"
+        case .sftp, .ftp:
+            var text = kind == .sftp ? "sftp://" : (ftpProtection ?? .explicit).scheme + "://"
             if let user, !user.isEmpty { text += user + "@" }
             text += host.contains(":") ? "[\(host)]" : host
             if let port { text += ":\(port)" }
             if let path, !path.isEmpty { text += path.hasPrefix("/") ? path : "/" + path }
             return text
         case .s3:
+            if browsesBuckets { return "s3://" + host }
             return "s3://" + (bucket ?? "") + (host.isEmpty ? "" : " (\(host))")
         }
     }
+
+    package var browsesBuckets: Bool { kind == .s3 && bucket == "" }
 
     // MARK: - Checking what's typed
 
@@ -117,8 +131,12 @@ package nonisolated struct RemoteServer: Codable, Equatable, Hashable, Sendable,
         if let user, !Self.isValidUser(user) { return .user }
         if let port, !(1...65535).contains(port) { return .port }
         if let path, !Self.isValidPath(path) { return .path }
+        if kind == .ftp {
+            guard ftpProtection != nil else { return .host }
+            if let path, !path.hasPrefix("/") || path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) { return .path }
+        }
         if kind == .s3 {
-            guard let bucket, Self.isValidBucket(bucket) else { return .bucket }
+            guard let bucket, bucket.isEmpty || Self.isValidBucket(bucket) else { return .bucket }
             guard let region, Self.isValidRegion(region) else { return .region }
             guard let accessKeyID, Self.isValidAccessKey(accessKeyID) else { return .accessKey }
         }
@@ -156,9 +174,37 @@ package nonisolated struct RemoteServer: Codable, Equatable, Hashable, Sendable,
         return .success(server)
     }
 
+    /// Reconnecting the same named profile preserves its ID. Other folders and labels on the same host are
+    /// separate bookmarks; editing explicitly keeps the selected bookmark's identity.
+    package static func sftpProfile(address: String, name: String, startFolder: String, editing: RemoteServer?,
+                                    saved: [RemoteServer]) throws -> RemoteServer {
+        var server = try sftp(from: address).get()
+        let folder = startFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !folder.isEmpty {
+            guard folder.hasPrefix("/"), isValidPath(folder),
+                  !folder.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else { throw Problem.path }
+            server.path = folder
+        }
+        if let path = server.path, path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) { throw Problem.path }
+        return server.namedProfile(name, editing: editing, saved: saved)
+    }
+
+    func namedProfile(_ name: String, editing: Self?, saved: [Self]) -> Self {
+        let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = saved.filter {
+            $0.kind == kind && $0.host.caseInsensitiveCompare(host) == .orderedSame && $0.user == user &&
+                $0.port == port && $0.path == path && $0.ftpProtection == ftpProtection && (label.isEmpty || $0.name == label)
+        }
+        let previous = editing ?? (matches.count == 1 ? matches.first : matches.first { $0.name == host })
+        var profile = self
+        if let previous { profile.id = previous.id }
+        profile.name = label.isEmpty ? (editing == nil ? previous?.name ?? host : host) : label
+        return profile
+    }
+
     /// Whether `other` (the same server, edited) reaches a different place: another host, login, port, bucket or region.
     package func reachesSomewhereElse(than other: RemoteServer) -> Bool {
-        host.lowercased() != other.host.lowercased() || user != other.user || port != other.port || bucket != other.bucket
+        kind != other.kind || ftpProtection != other.ftpProtection || host.lowercased() != other.host.lowercased() || user != other.user || port != other.port || bucket != other.bucket
             || region != other.region || (pathStyle ?? false) != (other.pathStyle ?? false)
     }
 

@@ -70,7 +70,7 @@ package nonisolated enum SFTPError: Error, Equatable, LocalizedError {
 /// to vet before they become local paths. Call `close()` when done: the reader threads keep the client alive until then.
 package nonisolated final class SFTPClient: @unchecked Sendable {
     private enum Packet: UInt8 {
-        case `init` = 1, version = 2, open = 3, close = 4, read = 5, write = 6, lstat = 7, fstat = 8, setstat = 9
+        case `init` = 1, version = 2, open = 3, close = 4, read = 5, write = 6, lstat = 7, fstat = 8, setstat = 9, fsetstat = 10
         case opendir = 11, readdir = 12, remove = 13, mkdir = 14, rmdir = 15, realpath = 16, stat = 17, rename = 18
         case readlink = 19, status = 101, handle = 102, data = 103, name = 104, attrs = 105, extended = 200
     }
@@ -268,10 +268,6 @@ package nonisolated final class SFTPClient: @unchecked Sendable {
         try expectOK(request(.setstat) { $0.string(path); $0.attributes(SFTPAttributes(accessTime: access, modificationTime: modification)) })
     }
 
-    package func setPermissions(_ path: String, _ permissions: UInt32) throws {
-        try expectOK(request(.setstat) { $0.string(path); $0.attributes(SFTPAttributes(permissions: permissions)) })
-    }
-
     // MARK: - Transfers
 
     /// Copies the remote file at `path` into `destination` (made or emptied), several reads in flight. `progress` gets
@@ -284,6 +280,36 @@ package nonisolated final class SFTPClient: @unchecked Sendable {
         guard FileManager.default.createFile(atPath: destination.path, contents: nil),
               let file = try? FileHandle(forWritingTo: destination) else { throw CocoaError(.fileWriteUnknown) }
         defer { try? file.close() }
+        try readContents(handle, limit: limit, progress: progress, stop: stop) { try file.write(contentsOf: $0) }
+    }
+
+    /// The metadata and bytes of one opened regular file. A renamed link or an in-place writer invalidates the read.
+    package func inspectFile(_ path: String, stop: () -> Bool, consume: (Data) throws -> Void) throws -> SFTPAttributes {
+        let before = try lstat(path)
+        guard before.isRegularFile, let size = before.size, size <= UInt64(Int64.max),
+              try realPath(path) == path else { throw POSIXError(.ESTALE) }
+        let handle = try openHandle(.open) { $0.string(path); $0.uint32(0x01); $0.attributes(SFTPAttributes()) }
+        defer { closeHandle(handle) }
+        func matches(_ other: SFTPAttributes) -> Bool {
+            other.size == before.size && other.uid == before.uid && other.gid == before.gid &&
+                other.permissions == before.permissions && other.modificationTime == before.modificationTime
+        }
+        func openedAttributes() throws -> SFTPAttributes {
+            let reply = try request(.fstat) { $0.bytes(handle) }
+            guard reply.type == Packet.attrs.rawValue else { throw try failure(reply) }
+            var reader = Reader(reply.body)
+            return try reader.attributes()
+        }
+        guard try matches(openedAttributes()) else { throw POSIXError(.ESTALE) }
+        var received: Int64 = 0
+        try readContents(handle, limit: Int64(size), progress: { received = $0 }, stop: stop, consume: consume)
+        guard received == Int64(size), try matches(openedAttributes()), try matches(lstat(path)), try realPath(path) == path
+        else { throw POSIXError(.ESTALE) }
+        return before
+    }
+
+    private func readContents(_ handle: [UInt8], limit: Int64, progress: (Int64) -> Void, stop: () -> Bool,
+                              consume: (Data) throws -> Void) throws {
         var requested: UInt64 = 0
         var written: UInt64 = 0
         var inFlight: [(offset: UInt64, waiter: Waiter, id: UInt32)] = []
@@ -312,7 +338,7 @@ package nonisolated final class SFTPClient: @unchecked Sendable {
             guard next.offset == written else { continue } // past a short read: asked again below
             let (nextWritten, overflow) = Int64(clamping: written).addingReportingOverflow(Int64(data.count))
             guard !overflow, nextWritten <= limit else { throw SFTPError.tooLarge }
-            try file.write(contentsOf: data)
+            try consume(Data(data))
             written += UInt64(data.count)
             progress(Int64(written))
             if data.count < Self.chunk, !reachedEnd {
@@ -328,12 +354,23 @@ package nonisolated final class SFTPClient: @unchecked Sendable {
     /// gives it `modificationDate`.
     package func upload(_ source: URL, to path: String, permissions: UInt32 = 0o644, modificationDate: Date? = nil,
                 progress: (Int64) -> Void = { _ in }, stop: () -> Bool = { false }) throws {
-        // WRITE | CREAT | TRUNC
-        let handle = try openHandle(.open) { $0.string(path); $0.uint32(0x02 | 0x08 | 0x10); $0.attributes(SFTPAttributes(permissions: permissions)) }
-        var closed = false
-        defer { if !closed { closeHandle(handle) } }
         let file = try FileHandle(forReadingFrom: source)
         defer { try? file.close() }
+        try upload(file, to: path, permissions: permissions, exclusive: false, progress: progress, stop: stop)
+        if let modificationDate {
+            let raw = modificationDate.timeIntervalSince1970
+            let seconds = raw.isFinite ? UInt32(clamping: Int64(min(max(raw, 0), Double(UInt32.max)))) : 0
+            try? setTimes(path, access: seconds, modification: seconds)
+        }
+    }
+
+    /// Exclusive creation protects edit transactions even if their staging name is already in use.
+    package func upload(_ file: FileHandle, to path: String, permissions: UInt32, exclusive: Bool,
+                        progress: (Int64) -> Void, stop: () -> Bool) throws {
+        let flags: UInt32 = 0x02 | 0x08 | (exclusive ? 0x20 : 0x10) // WRITE | CREAT | (EXCL or TRUNC)
+        let handle = try openHandle(.open) { $0.string(path); $0.uint32(flags); $0.attributes(SFTPAttributes(permissions: permissions)) }
+        var closed = false
+        defer { if !closed { closeHandle(handle) } }
         var offset: UInt64 = 0
         var inFlight: [(waiter: Waiter, id: UInt32)] = []
         var finished = false
@@ -359,13 +396,11 @@ package nonisolated final class SFTPClient: @unchecked Sendable {
             progress(max(0, Int64(offset) - Int64(inFlight.count * Self.chunk)))
         }
         progress(Int64(offset))
+        if exclusive {
+            try expectOK(request(.fsetstat) { $0.bytes(handle); $0.attributes(SFTPAttributes(permissions: permissions)) })
+        }
         closed = true
         try expectOK(request(.close) { $0.bytes(handle) })
-        if let modificationDate {
-            let raw = modificationDate.timeIntervalSince1970
-            let seconds = raw.isFinite ? UInt32(clamping: Int64(min(max(raw, 0), Double(UInt32.max)))) : 0
-            try? setTimes(path, access: seconds, modification: seconds)
-        }
     }
 
     // MARK: - Protocol

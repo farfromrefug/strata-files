@@ -3,6 +3,7 @@ import AppKit
 extension Notification.Name {
     package static let alternatingRowsChanged = Notification.Name("StrataAlternatingRowsChanged")
     package static let cloudRootCrumbsChanged = Notification.Name("StrataCloudRootCrumbsChanged")
+    package static let gitIntegrationChanged = Notification.Name("StrataGitIntegrationChanged")
     package static let fitColumnWidthsChanged = Notification.Name("StrataFitColumnWidthsChanged")
     package static let listNamesChanged = Notification.Name("StrataListNamesChanged")
     package static let prefsChanged = Notification.Name("StrataPrefsChanged")
@@ -15,6 +16,8 @@ extension Notification.Name {
     package static let previewOptionsChanged = Notification.Name("StrataPreviewOptionsChanged")
     /// A sidebar section was hidden or shown: every window's sidebar follows.
     package static let sidebarSectionsCollapsed = Notification.Name("StrataSidebarSectionsCollapsed")
+    package static let sidebarHiddenChanged = Notification.Name("StrataSidebarHiddenChanged")
+    package static let sidebarDevicesChanged = Notification.Name("StrataSidebarDevicesChanged")
     package static let sidebarSectionOrderChanged = Notification.Name("StrataSidebarSectionOrderChanged")
     /// The folders excluded from the file index changed (Settings ▸ Search & Index); posted by the preferences that changed.
     package static let indexExclusionsChanged = Notification.Name("StrataIndexExclusionsChanged")
@@ -73,6 +76,7 @@ package final class Prefs: PreviewTextSettings {
         static let foldersFirst = "foldersFirst"
         static let lastLocation = "lastLocation"
         static let returnOpens = "returnOpens"
+        static let doubleClickBackgroundOpensParent = "doubleClickBackgroundOpensParent"
         static let terminal = "terminalApp"
         static let newWindowsAtHome = "newWindowsAtHome"
         static let newWindowLocation = "newWindowLocation"
@@ -86,6 +90,7 @@ package final class Prefs: PreviewTextSettings {
         static let previewBrowserFraction = "previewBrowserFraction"
         static let previewColumnWidths = "previewColumnWidths"
         static let verifyCopies = "verifyCopies"
+        static let gitIntegration = "gitIntegration"
         static let favoritePaths = "favoritePaths"
         static let reopenWindows = "reopenWindows"
         static let openArchivesAsFolders = "openArchivesAsFolders"
@@ -109,6 +114,9 @@ package final class Prefs: PreviewTextSettings {
         static let dockSearch = "dockSearch"
         static let collapsedSidebarSections = "collapsedSidebarSections"
         static let sidebarSectionOrder = "sidebarSectionOrder"
+        static let hiddenSidebarSections = "hiddenSidebarSections"
+        static let hiddenSidebarItems = "hiddenSidebarItems"
+        static let sidebarSeparatesDevices = "sidebarSeparatesDevices"
         static let newFileExtension = "newFileExtension"
         static let dualPaneAddressBars = "dualPaneAddressBars"
         static let indexExcludedFolders = "indexExcludedFolders"
@@ -156,6 +164,38 @@ package final class Prefs: PreviewTextSettings {
         }
     }
 
+    /// Sidebar sections you've taken out of the sidebar (Hide on a section's menu), by ID. Right-click the sidebar to bring
+    /// them back.
+    package var hiddenSidebarSections: Set<String> {
+        get { Set(defaults.stringArray(forKey: Key.hiddenSidebarSections) ?? []) }
+        set {
+            guard newValue != hiddenSidebarSections else { return }
+            defaults.set(newValue.sorted(), forKey: Key.hiddenSidebarSections)
+            notifications.post(name: .sidebarHiddenChanged, object: self)
+        }
+    }
+
+    /// Rows you've taken out of the sidebar (a disk, the Trash, Containers, Recents…), by `SidebarItem.hideKey`. A row
+    /// that isn't there at the moment, such as a disk that is unmounted, stays on the list.
+    package var hiddenSidebarItems: Set<String> {
+        get { Set(defaults.stringArray(forKey: Key.hiddenSidebarItems) ?? []) }
+        set {
+            guard newValue != hiddenSidebarItems else { return }
+            defaults.set(newValue.sorted(), forKey: Key.hiddenSidebarItems)
+            notifications.post(name: .sidebarHiddenChanged, object: self)
+        }
+    }
+
+    /// The sidebar lists disks in a Devices section of their own, apart from Locations. Off unless turned on.
+    package var sidebarSeparatesDevices: Bool {
+        get { defaults.bool(forKey: Key.sidebarSeparatesDevices) }
+        set {
+            guard sidebarSeparatesDevices != newValue else { return }
+            defaults.set(newValue, forKey: Key.sidebarSeparatesDevices)
+            notifications.post(name: .sidebarDevicesChanged, object: self)
+        }
+    }
+
     /// Whether Strata keeps its file index (Settings ▸ Search & Index): on until you turn it off.
     package var indexesFiles: Bool {
         get { defaults.object(forKey: Key.indexesFiles) as? Bool ?? true }
@@ -199,6 +239,12 @@ package final class Prefs: PreviewTextSettings {
     package var returnOpens: Bool {
         get { defaults.bool(forKey: Key.returnOpens) }
         set { defaults.set(newValue, forKey: Key.returnOpens) }
+    }
+
+    /// A double-click on a folder's background goes to the enclosing folder (Finder does nothing there).
+    package var doubleClickBackgroundOpensParent: Bool {
+        get { defaults.bool(forKey: Key.doubleClickBackgroundOpensParent) }
+        set { defaults.set(newValue, forKey: Key.doubleClickBackgroundOpensParent) }
     }
 
     /// Bundle id of the terminal for "Open in Terminal"; nil picks the first installed of Ghostty, iTerm, Warp, Terminal.
@@ -404,6 +450,16 @@ package final class Prefs: PreviewTextSettings {
     package var verifyCopies: Bool {
         get { defaults.bool(forKey: Key.verifyCopies) }
         set { defaults.set(newValue, forKey: Key.verifyCopies) }
+    }
+
+    /// Git status badges, the branch in the path bar and the project inspector's Git card. On unless turned off.
+    package var gitIntegration: Bool {
+        get { defaults.object(forKey: Key.gitIntegration) as? Bool ?? true }
+        set {
+            guard gitIntegration != newValue else { return }
+            defaults.set(newValue, forKey: Key.gitIntegration)
+            notifications.post(name: .gitIntegrationChanged, object: self)
+        }
     }
 
     package var newWindowLocation: NewWindowLocation {

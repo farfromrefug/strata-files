@@ -112,6 +112,20 @@ package nonisolated final class SFTPBackend: RemoteBackend {
         }
     }
 
+    package func checkoutForEditing(_ path: String, on server: RemoteServer, storage: SecureStorage.Context) async throws -> SFTPEditDocument {
+        let stop = StopFlag()
+        return try await Self.run(stop: stop) { [client] in
+            try SFTPEditDocument.checkout(server: server, path: path, storage: storage, client: client, stop: stop)
+        }
+    }
+
+    package func publish(_ document: SFTPEditDocument, expected: SFTPEditDocument.Revision) async throws -> SFTPEditDocument.Save {
+        let stop = StopFlag()
+        return try await Self.run(stop: stop) { [client] in
+            try document.publish(expected: expected, client: client, stop: stop)
+        }
+    }
+
     package var isAlive: Bool { client.isConnected }
     package func close() { client.close() }
 
@@ -268,10 +282,9 @@ package nonisolated final class S3Backend: RemoteBackend {
     }
 
     /// A proposed credential stays private to this backend until its connection is verified and saved.
-    package init(_ server: RemoteServer, secret: String) throws {
-        guard let bucket = server.bucket, let region = server.region, let keyID = server.accessKeyID else { throw RemoteError.unknownServer }
-        client = S3Client(host: server.host, port: server.port, bucket: bucket, region: region, pathStyle: server.pathStyle ?? false,
-                          credentials: S3Credentials(accessKeyID: keyID, secretAccessKey: secret))
+    package convenience init(_ server: RemoteServer, secret: String) throws {
+        guard !server.browsesBuckets else { throw RemoteError.unknownServer }
+        try self.init(client: S3Client(server: server, secret: secret))
     }
 
     /// Over `client` as it is (tests answer its requests themselves).
@@ -279,8 +292,8 @@ package nonisolated final class S3Backend: RemoteBackend {
         self.client = client
     }
 
-    package var isAlive: Bool { true }
-    package func close() {}
+    package var isAlive: Bool { client.isOpen }
+    package func close() { client.close() }
 
     /// "/photos/2026" → "photos/2026".
     private static func key(_ path: String) -> String {
@@ -537,6 +550,13 @@ package actor RemoteSessions {
         }
     }
 
+    /// Background saves use only an already connected, unchanged profile. They never reopen a disconnected server.
+    package func connectedBackend(for expected: RemoteServer) -> (any RemoteBackend)? {
+        guard replacements[expected.id] == nil, server(expected.id) == expected, backendServers[expected.id] == expected,
+              let backend = backends[expected.id], backend.isAlive else { return nil }
+        return backend
+    }
+
     package func isConnected(_ id: String) -> Bool {
         backends[id]?.isAlive == true
     }
@@ -602,7 +622,7 @@ package actor RemoteSessions {
     }
 
     nonisolated private static func makeBackend(_ server: RemoteServer) async throws -> any RemoteBackend {
-        try await RemoteConnector.native.connect(server, server.kind == .s3 ? RemoteKeychain.shared.secret(for: server) : nil)
+        try await RemoteConnector.native.connect(server, server.usesKeychain ? RemoteKeychain.shared.secret(for: server) : nil)
     }
 
     @MainActor private static func announce(_ id: String, connected: Bool) {
@@ -625,10 +645,13 @@ package nonisolated struct RemoteConnector: Sendable {
 
     package static let native = RemoteConnector { server, secret in
         switch server.kind {
+        case .ftp: return try FTPBackend(server: server, password: secret)
         case .sftp: return try await SFTPBackend.connect(server, askpass: await askpassEnvironment(for: server))
         case .s3:
             guard let secret else { throw RemoteError.noSecret }
-            return try S3Backend(server, secret: secret)
+            let client = try S3Client(server: server, secret: secret)
+            if server.browsesBuckets { return S3AccountBackend(client: client) }
+            return S3Backend(client: client)
         }
     }
 

@@ -55,6 +55,7 @@ cp -R "$bins/Strata_StrataTheme.bundle" "$app/Contents/Resources/Strata_StrataTh
 cp -R "$bins/Strata_StrataPreviews.bundle" "$app/Contents/Resources/Strata_StrataPreviews.bundle"
 python3 scripts/check-app-resources.py "$app" "$bins/StrataResourceCheck" Tests/PreviewDocuments/07-Issue36-Mermaid.md
 # Credits for the third-party software Strata includes or builds on (Sparkle, libarchive) travel with the app.
+cp -R Resources/FileComparison "$app/Contents/Resources/FileComparison"
 cp THIRD_PARTY_NOTICES.md "$app/Contents/Resources/THIRD_PARTY_NOTICES.md"
 cp Resources/Info.plist "$app/Contents/Info.plist"
 if [[ -n "${STRATA_VERSION:-}" ]]; then
@@ -83,9 +84,16 @@ identity="${STRATA_SIGNING_IDENTITY:-}"
 if [[ -z "$identity" ]]; then
   identity=$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1)
 fi
-sign=(--force --options runtime --sign "${identity:--}")
-if [[ -n "${STRATA_KEYCHAIN:-}" ]]; then sign+=(--keychain "$STRATA_KEYCHAIN"); fi
-if [[ "${STRATA_TIMESTAMP:-}" == 1 && -n "$identity" ]]; then sign+=(--timestamp); fi
+identity="${identity:--}"
+sign=(--force --sign "$identity")
+signer="ad-hoc"
+if [[ "$identity" != "-" ]]; then
+  # Hardened library validation needs a Team ID shared by Strata and its frameworks.
+  sign+=(--options runtime)
+  if [[ -n "${STRATA_KEYCHAIN:-}" ]]; then sign+=(--keychain "$STRATA_KEYCHAIN"); fi
+  if [[ "${STRATA_TIMESTAMP:-}" == 1 ]]; then sign+=(--timestamp); fi
+  signer="$identity"
+fi
 # Inside out: Sparkle's helpers, then the framework, the command-line helper, the archive service, and the bundle that
 # seals them all.
 codesign "${sign[@]}" "$app/Contents/Frameworks/SQLCipher.framework" >/dev/null
@@ -106,7 +114,6 @@ scripts/archive-service.sh "$app" "$bins" --identifier "$local_identifier" \
   --service-entitlements Sources/StrataArchiveService/ArchiveService.entitlements \
   --worker-entitlements Sources/StrataArchiveWorker/ArchiveWorker.entitlements -- "${sign[@]}"
 codesign "${sign[@]}" "$app" >/dev/null
-if [[ -n "$identity" ]]; then signer="Developer ID"; else signer="ad-hoc"; fi
 echo "Built $app ($config, signed $signer)"
 
 if [[ "${2:-}" == "--open" ]]; then

@@ -1,6 +1,7 @@
 import CryptoKit
 import CNativeReaders
 import Foundation
+import Synchronization
 
 package nonisolated struct S3Credentials: Sendable, Equatable {
     package var accessKeyID: String
@@ -111,7 +112,9 @@ package nonisolated final class S3Client: Sendable {
     package let region: String
     package let pathStyle: Bool
     private let credentials: S3Credentials
-    private let session: URLSession
+    private let transport: Transport
+    var isOpen: Bool { transport.isOpen }
+    func close() { transport.close() }
 
     /// Pages of a listing at most (a thousand keys each).
     package static let maxPages = 20_000
@@ -127,15 +130,80 @@ package nonisolated final class S3Client: Sendable {
         self.bucket = bucket
         self.region = region
         // A bucket name with dots doesn't fit the endpoint's certificate as a subdomain.
-        self.pathStyle = pathStyle || bucket.contains(".")
+        self.pathStyle = pathStyle || bucket.contains(".") || host.contains(":")
         self.credentials = credentials
-        configuration.timeoutIntervalForRequest = 60
-        configuration.httpCookieAcceptPolicy = .never
-        configuration.urlCache = nil
-        session = URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
+        transport = Transport(configuration: configuration)
     }
 
-    deinit { session.invalidateAndCancel() }
+    convenience init(server: RemoteServer, secret: String) throws {
+        guard server.validate() == nil, let bucket = server.bucket, let region = server.region, let keyID = server.accessKeyID
+        else { throw RemoteError.unknownServer }
+        self.init(host: server.host, port: server.port, bucket: bucket, region: region, pathStyle: server.pathStyle ?? false,
+                  credentials: S3Credentials(accessKeyID: keyID, secretAccessKey: secret))
+    }
+
+    private init(account: S3Client, bucket: String, region: String) {
+        let endpoint = "s3." + account.region + ".amazonaws.com"
+        let regionalAWS = account.host == endpoint || account.host == "s3.amazonaws.com"
+        host = regionalAWS ? "s3." + region + ".amazonaws.com" : account.host
+        self.region = regionalAWS ? region : account.region
+        port = account.port
+        self.bucket = bucket
+        pathStyle = account.pathStyle || bucket.contains(".")
+        credentials = account.credentials
+        transport = account.transport
+    }
+
+    package func scoped(to bucket: String, region: String?) throws -> S3Client {
+        guard self.bucket.isEmpty, RemoteServer.isValidBucket(bucket), region.map(RemoteServer.isValidRegion) != false
+        else { throw S3Error.badResponse }
+        return S3Client(account: self, bucket: bucket, region: region ?? self.region)
+    }
+
+    private final class Transport: Sendable {
+        private let session: URLSession
+        private let requests = Mutex<[UUID: @Sendable () -> Void]?>([:])
+
+        var isOpen: Bool { requests.withLock { $0 != nil } }
+
+        init(configuration: URLSessionConfiguration) {
+            configuration.timeoutIntervalForRequest = 60
+            configuration.httpCookieAcceptPolicy = .never
+            configuration.urlCache = nil
+            session = URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
+        }
+        func perform<Value: Sendable>(_ operation: @escaping @Sendable (URLSession) async throws -> Value) async throws -> Value {
+            try Task.checkCancellation()
+            let id = UUID()
+            let task = try requests.withLock { pending in
+                guard pending != nil else { throw CancellationError() }
+                let task = Task { [session] in
+                    try Task.checkCancellation()
+                    return try await operation(session)
+                }
+                pending?[id] = { task.cancel() }
+                return task
+            }
+            defer { requests.withLock { $0?[id] = nil } }
+            return try await withTaskCancellationHandler {
+                let value = try await task.value
+                try Task.checkCancellation()
+                guard isOpen else { throw CancellationError() }
+                return value
+            } onCancel: { task.cancel() }
+        }
+
+        func close() {
+            let pending = requests.withLock { current in
+                let pending = current
+                current = nil
+                return pending
+            }
+            pending?.values.forEach { $0() }
+        }
+
+        deinit { session.invalidateAndCancel() }
+    }
 
     private var isLocal: Bool { ["localhost", "127.0.0.1", "::1"].contains(host.lowercased()) }
 
@@ -144,8 +212,10 @@ package nonisolated final class S3Client: Sendable {
     private func request(_ method: String, key: String = "", query: [(String, String)] = [], headers: [String: String] = [:],
                          payloadHash: String = S3Signer.emptyHash) throws -> URLRequest {
         let scheme = isLocal ? "http" : "https"
-        let authority = (pathStyle ? host : "\(bucket).\(host)") + (port.map { ":\($0)" } ?? "")
-        let path = (pathStyle ? "/\(bucket)/" : "/") + S3Signer.encode(key, keepSlash: true)
+        let serviceRoot = bucket.isEmpty
+        let endpoint = host.contains(":") ? "[\(host)]" : host
+        let authority = (pathStyle || serviceRoot ? endpoint : "\(bucket).\(endpoint)") + (port.map { ":\($0)" } ?? "")
+        let path = (pathStyle && !serviceRoot ? "/\(bucket)/" : "/") + S3Signer.encode(key, keepSlash: true)
         var text = "\(scheme)://\(authority)\(path)"
         if !query.isEmpty {
             text += "?" + query.map { "\(S3Signer.encode($0.0, keepSlash: false))=\(S3Signer.encode($0.1, keepSlash: false))" }.joined(separator: "&")
@@ -153,8 +223,7 @@ package nonisolated final class S3Client: Sendable {
         guard let url = URL(string: text), url.scheme == "https" || isLocal else { throw S3Error.insecure }
         var request = URLRequest(url: url)
         request.httpMethod = method
-        let signedHost = pathStyle ? host + (port.map { ":\($0)" } ?? "") : authority
-        let signature = S3Signer.sign(method: method, host: signedHost, path: path, query: query, headers: headers,
+        let signature = S3Signer.sign(method: method, host: authority, path: path, query: query, headers: headers,
                                       payloadHash: payloadHash, credentials: credentials, region: region, date: Date())
         for (name, value) in headers.merging(signature, uniquingKeysWith: { _, new in new }) {
             request.setValue(value, forHTTPHeaderField: name)
@@ -173,17 +242,42 @@ package nonisolated final class S3Client: Sendable {
 
     /// A request's answer, read up to `maxBody` (a service that won't stop talking is cut off, not held in memory).
     @concurrent private func send(_ request: URLRequest) async throws -> (Data, URLResponse) {
-        let (bytes, response) = try await session.bytes(for: request)
-        if response.expectedContentLength > Int64(Self.maxBody) { throw S3Error.tooLarge }
-        var body = Data()
-        for try await byte in bytes {
-            body.append(byte)
-            if body.count > Self.maxBody { throw S3Error.tooLarge }
+        try await transport.perform { session in
+            let (bytes, response) = try await session.bytes(for: request)
+            if response.expectedContentLength > Int64(Self.maxBody) { throw S3Error.tooLarge }
+            var body = Data()
+            for try await byte in bytes {
+                body.append(byte)
+                if body.count > Self.maxBody { throw S3Error.tooLarge }
+            }
+            return (body, response)
         }
-        return (body, response)
     }
 
     // MARK: - Operations
+
+    /// The account's general-purpose buckets. Service pages use ContinuationToken, distinct from ListObjectsV2.
+    @concurrent func listBuckets() async throws -> [S3Bucket] {
+        guard bucket.isEmpty else { throw S3Error.badResponse }
+        var buckets: [S3Bucket] = []
+        var tokens: Set<String> = [], names: Set<String> = []
+        var next: String?
+        repeat {
+            try Task.checkCancellation()
+            var query = [("max-buckets", "1000")]
+            if let next { query.append(("continuation-token", next)) }
+            let (body, response) = try await send(request("GET", query: query))
+            try Self.check(response, body)
+            let page = try S3BucketPage.parse(body)
+            for item in page.buckets {
+                guard names.insert(item.name).inserted, names.count <= 1_000_000 else { throw S3Error.badResponse }
+                buckets.append(item)
+            }
+            next = page.token
+            if let next, (!tokens.insert(next).inserted || tokens.count >= Self.maxPages) { throw S3Error.badResponse }
+        } while next != nil
+        return buckets
+    }
 
     /// What's directly inside `prefix` ("" for the top, else ending in "/"): its folders and objects.
     @concurrent package func list(_ prefix: String) async throws -> [S3Item] {
@@ -235,7 +329,15 @@ package nonisolated final class S3Client: Sendable {
     /// ends it between chunks, as does cancelling the task.
     @concurrent package func download(_ key: String, to destination: URL, limit: Int64 = .max, progress: @escaping @Sendable (Int64) -> Void = { _ in },
                   stop: StopFlag = StopFlag()) async throws {
-        let (bytes, response) = try await session.bytes(for: request("GET", key: key))
+        let request = try request("GET", key: key)
+        try await transport.perform { session in
+            let (bytes, response) = try await session.bytes(for: request)
+            try await Self.writeDownload(bytes, response: response, to: destination, limit: limit, progress: progress, stop: stop)
+        }
+    }
+
+    private static func writeDownload(_ bytes: URLSession.AsyncBytes, response: URLResponse, to destination: URL,
+                                      limit: Int64, progress: @Sendable (Int64) -> Void, stop: StopFlag) async throws {
         guard let http = response as? HTTPURLResponse else { throw S3Error.badResponse }
         guard (200..<300).contains(http.statusCode) else {
             var body = Data()
@@ -263,6 +365,8 @@ package nonisolated final class S3Client: Sendable {
                 progress(total)
             }
         }
+        try Task.checkCancellation()
+        guard !stop.isSet else { throw CancellationError() }
         try file.write(contentsOf: buffer)
         progress(total + Int64(buffer.count))
     }
@@ -273,15 +377,20 @@ package nonisolated final class S3Client: Sendable {
         guard size <= 5 << 30 else { throw S3Error.tooLarge }
         var request = try request("PUT", key: key, headers: ["Content-Length": String(size)], payloadHash: S3Signer.unsignedPayload)
         request.timeoutInterval = 3600
-        let task = session.uploadTask(with: request, fromFile: source)
-        let (body, response) = try await S3Upload.response(to: task, maximumBytes: Self.maxBody, progress: progress)
+        let (body, response) = try await transport.perform { [request] session in
+            let task = session.uploadTask(with: request, fromFile: source)
+            return try await S3Upload.response(to: task, maximumBytes: Self.maxBody, progress: progress)
+        }
         try Self.check(response, body)
     }
 
     /// An empty "folder/" marker, so a new folder shows before anything is in it.
     @concurrent package func makeFolder(_ prefix: String) async throws {
-        let task = try session.uploadTask(with: request("PUT", key: prefix, headers: ["Content-Length": "0"]), from: Data())
-        let (body, response) = try await S3Upload.response(to: task, maximumBytes: Self.maxBody, progress: { _ in })
+        let request = try request("PUT", key: prefix, headers: ["Content-Length": "0"])
+        let (body, response) = try await transport.perform { session in
+            let task = session.uploadTask(with: request, from: Data())
+            return try await S3Upload.response(to: task, maximumBytes: Self.maxBody, progress: { _ in })
+        }
         try Self.check(response, body)
     }
 
@@ -322,7 +431,7 @@ nonisolated private final class NoRedirects: NSObject, URLSessionTaskDelegate, S
 
 /// S3 never sends a DTD: one that does could expand entities without end, so it isn't parsed at all. Nor anything but
 /// UTF-8 (a NUL byte means UTF-16 or worse, where the check above wouldn't see the declaration).
-nonisolated private func declaresDocumentType(_ data: Data) -> Bool {
+nonisolated func declaresDocumentType(_ data: Data) -> Bool {
     data.range(of: Data("<!DOCTYPE".utf8)) != nil || data.range(of: Data("<!ENTITY".utf8)) != nil || data.contains(0)
 }
 

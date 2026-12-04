@@ -52,6 +52,7 @@ nonisolated package final class IndexStore: @unchecked Sendable {
         /// The allocated column sums known values; this bit prevents publishing an incomplete total.
         package static let unknownAllocation: UInt16 = 1 << 7
         package static let unreadDirectory: UInt16 = 1 << 8
+        package static let mountPoint: UInt16 = 1 << 9
     }
 
     private let persistenceLock = NSLock()
@@ -194,6 +195,7 @@ nonisolated package final class IndexStore: @unchecked Sendable {
                 let name = UnsafeRawBufferPointer(rebasing: nameBuffer[item.nameOffset..<(item.nameOffset + item.nameLength)])
                 var f: UInt16 = inherited
                 if item.isDirectory { f |= Flag.directory | Flag.unreadDirectory | Flag.unknownAllocation }
+                if item.isMountPoint { f |= Flag.mountPoint }
                 if item.isPackage { f |= Flag.package }
                 if item.isSymlink { f |= Flag.symlink }
                 if item.isHidden { f |= Flag.hidden }
@@ -345,6 +347,25 @@ nonisolated package final class IndexStore: @unchecked Sendable {
                     child = nextSibling[Int(child)]
                 }
             }
+        }
+
+        /// Earlier indexes could tombstone a configured root when its path disappeared.
+        /// Its former descendants are already retired. Keep every other ID and restore the
+        /// root as an empty placeholder for the worker to verify against disk.
+        mutating func restoreDeletedRoots() -> Bool {
+            var restored = false
+            for root in roots where !isLive(root.id) {
+                let i = Int(root.id)
+                firstChild[i] = -1
+                size[i] = 0
+                allocated[i] = 0
+                fileCount[i] = 0
+                flags[i] = Flag.directory | Flag.unreadDirectory | Flag.unknownAllocation
+                unknownChildCounts.removeValue(forKey: root.id)
+                deletedEntries -= 1
+                restored = true
+            }
+            return restored
         }
 
         /// Entries flagged deleted (they stay until `compacted()`).

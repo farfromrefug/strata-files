@@ -84,6 +84,7 @@ final class GalleryViewController: NSViewController, FileItemCollection, FileCol
         configureStrip()
         configurePreview()
         configureLabels()
+        updatePreviewInfo(for: nil)
         let root = GalleryRootView()
         root.controller = self
         root.wantsLayer = true
@@ -381,7 +382,7 @@ final class GalleryViewController: NSViewController, FileItemCollection, FileCol
     /// file); its thumbnail stands in meanwhile.
     private func schedulePreview(now: Bool = false, force: Bool = false) {
         let entry = lead.flatMap { $0 < entries.count ? entries[$0] : nil } ?? selectedEntries.first
-        updateLabels(entry)
+        updatePreviewInfo(for: entry)
         let canThumbnail = entry.map { thumbnails.canThumbnail($0) } ?? false
         let fallback = entry.map { thumbnails.icon(for: $0) }
         let stalePlaceholder = !canThumbnail && (!preview.isHidden || iconView.image !== fallback)
@@ -431,7 +432,10 @@ final class GalleryViewController: NSViewController, FileItemCollection, FileCol
 
     // MARK: - Selection
 
-    private func updateLabels(_ entry: FileEntry?) {
+    private func updatePreviewInfo(for entry: FileEntry?) {
+        previewBox.isHidden = entry == nil
+        nameLabel.isHidden = entry == nil || renameField != nil
+        detailLabel.isHidden = entry == nil
         nameLabel.stringValue = entry?.displayName ?? ""
         nameLabel.setAccessibilityLabel(entry?.displayName)
         guard let entry else { detailLabel.stringValue = ""; detailLabel.toolTip = nil; return }
@@ -483,6 +487,17 @@ final class GalleryViewController: NSViewController, FileItemCollection, FileCol
         let selected = selectedEntries
         guard !selected.isEmpty else { return }
         fileDelegate?.fileView(self, open: selected)
+    }
+
+    /// `point` is in the strip's coordinates.
+    func doubleClicked(at point: NSPoint) {
+        if strip.indexPathForItem(at: point) != nil { openSelection() }
+        else { backgroundDoubleClicked() }
+    }
+
+    @discardableResult
+    fileprivate func backgroundDoubleClicked() -> Bool {
+        fileDelegate?.fileViewDoubleClickedBackground(self) ?? false
     }
 
     func handleKey(_ key: FileViewKey) -> Bool {
@@ -601,6 +616,13 @@ final class GalleryRootView: NSView {
         controller?.acceptBackgroundDrop(sender) ?? false
     }
 
+    /// Clicks the preview or its controls don't handle reach this view too; only one that hit it is the background.
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2, let superview, hitTest(superview.convert(event.locationInWindow, from: nil)) === self,
+           controller?.backgroundDoubleClicked() == true { return }
+        super.mouseDown(with: event)
+    }
+
     override func menu(for event: NSEvent) -> NSMenu? {
         guard let controller else { return nil }
         window?.makeFirstResponder(controller.strip)
@@ -643,7 +665,7 @@ final class GalleryStripView: FileCollectionView {
         let point = convert(event.locationInWindow, from: nil)
         super.mouseDown(with: event)
         controller?.noteClick(at: point)
-        if event.clickCount == 2, indexPathForItem(at: point) != nil { controller?.openSelection() }
+        if event.clickCount == 2 { controller?.doubleClicked(at: point) }
     }
 
     /// A mouse wheel (vertical) scrolls the strip sideways.

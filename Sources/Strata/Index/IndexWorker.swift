@@ -56,7 +56,10 @@ nonisolated package final class IndexWorker: @unchecked Sendable {
     private var savedExcluded: Set<String> = []
     private var dirty = false
     private var pending = IndexRefreshTree()
-    private var rescanNeeded = false
+    private var repair: IndexRepair?
+    private var repairGeneration = UUID()
+    private static let foldersPerFlush = 128
+    private var nextBatchScheduled = false
     private var saveScheduled = false
     /// Folders left out since the last compaction: one compaction follows a run of quick edits.
     private var compactionScheduled = false
@@ -64,12 +67,17 @@ nonisolated package final class IndexWorker: @unchecked Sendable {
     private var waitingTrees = IndexWaitingTrees()
     private var treesTimer: (id: UUID, deadline: UInt64)?
     private var lossRecovery = IndexLossRecovery()
+    /// Written once per loss, before waiting for a quiet interval. A crash during that
+    /// wait must leave a durable request to verify the roots, even for a kernel drop.
+    private var needsLossMarker = false
     private var recoveryTimer: (id: UUID, deadline: UInt64)?
     private var recoveryPoints = IndexRecoveryPoints()
     /// The journal the event IDs here belong to: nil when the volume of a watched folder has none.
     private var followedJournal: [String]?
     private let schedule: Schedule?
-    package static let defaultSaveInterval: TimeInterval = 10
+    // Search observes reconciled changes immediately. After a sudden exit the last durable cursor replays
+    // events since this bounded checkpoint interval. Explicit saves, shutdown and loss markers bypass the timer.
+    package static let defaultSaveInterval: TimeInterval = 60
     private static let minimumSaveRetryInterval: TimeInterval = 1
     package static let defaultFastFlushInterval: TimeInterval = 0.25
     package static let compactionDelay: TimeInterval = 1
@@ -119,17 +127,16 @@ nonisolated package final class IndexWorker: @unchecked Sendable {
     package init(watchesChanges: Bool = true, saveInterval: TimeInterval = IndexWorker.defaultSaveInterval,
                  fastFlushInterval: TimeInterval = IndexWorker.defaultFastFlushInterval,
                  deferredFlushInterval: TimeInterval = IndexWorker.defaultDeferredFlushInterval,
-                 replayEventLimit: Int = IndexEventInbox.defaultReplayEventLimit,
                  now: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
                  readClock: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
-                 readDirectory: @escaping DirectoryRead = BulkDirectoryReader.read,
+                 readDirectory: @escaping DirectoryRead = BulkDirectoryReader.readIndexedDirectory,
                  readItem: @escaping ItemRead = BulkDirectoryReader.readItem,
-                 readScannedDirectory: @escaping DirectoryRead = BulkDirectoryReader.read,
+                 readScannedDirectory: @escaping DirectoryRead = BulkDirectoryReader.readIndexedDirectory,
                  startEvents: (@Sendable ([String], UInt64) -> Bool)? = nil,
                  journal: @escaping @Sendable ([String]) -> [String]? = FSEventsStream.journal(for:),
                  mountedVolumes: @escaping IndexMountedVolumes.Reader = IndexMountedVolumes.inside,
                  schedule: Schedule? = nil) {
-        self.incoming = IndexEventInbox(replayEventLimit: replayEventLimit, now: now)
+        self.incoming = IndexEventInbox(now: now)
         self.watchesChanges = watchesChanges
         self.saveInterval = saveInterval
         self.hotFolders = IndexHotFolders(fastInterval: fastFlushInterval, deferredInterval: deferredFlushInterval)
@@ -210,6 +217,8 @@ nonisolated package final class IndexWorker: @unchecked Sendable {
             self.treesTimer = nil
             self.recoveryTimer = nil
             self.compactionScheduled = false
+            self.repair = nil
+            self.repairGeneration = UUID()
             self.store = nil
             self.config = nil
             IndexPersistence.remove(file)
@@ -272,10 +281,13 @@ nonisolated package final class IndexWorker: @unchecked Sendable {
         lookUpMountedVolumes(for: given)
         let config = leavingOutMountedVolumes(given)
         self.config = config
+        repairGeneration = UUID()
         discardQueuedWork()
         publish(.loading)
         if let (loaded, header) = savedIndex(config, importingPreviousIndex: importingPreviousIndex) {
             log.info("Loaded \(loaded.read { $0.count }) entries, replaying events since \(header.eventID)")
+            let restoredRoots = loaded.write { $0.restoreDeletedRoots() }
+            let needsRepair = restoredRoots || (watchesChanges && !isKeptNow(header.journal, config))
             store = loaded
             onStore?(loaded)
             lastEventID = header.eventID
@@ -283,8 +295,16 @@ nonisolated package final class IndexWorker: @unchecked Sendable {
             followedJournal = header.journal
             savedExcluded = Set(header.excluded)
             recoveryPoints.restart(at: header.eventID)
-            // Catch up on everything that changed since the save, then keep listening.
-            startWatching(config)
+            repair = restoredRoots ? nil : header.repair
+            if needsRepair {
+                beginRepair(config)
+            } else {
+                startWatching(config)
+                if let repair {
+                    log.info("Resuming index repair at entry \(repair.nextEntry)")
+                    scheduleRepair(after: 0)
+                }
+            }
             // Also when the saved exclusions are the ones wanted: a folder among them may still hold entries.
             reconfigure(config, previous: savedExcluded)
             if loaded.read({ $0.databaseRevision == nil }) {
@@ -308,11 +328,6 @@ nonisolated package final class IndexWorker: @unchecked Sendable {
             log.info("Full scan: \(String(describing: loadResult.map { $0.1.roots.map(\.path) }))")
             return nil
         }
-        // A worker that watches nothing asks no journal for anything.
-        guard !watchesChanges || isKeptNow(header.journal, config) else {
-            log.info("The saved index followed another journal than the one kept now")
-            return nil
-        }
         return (loaded, header)
     }
 
@@ -334,7 +349,6 @@ nonisolated package final class IndexWorker: @unchecked Sendable {
         defer { scanning.withLock { $0 = false } }
         let previousEventID = lastEventID
         let previousPendingID = pendingEventID
-        let previousRescanNeeded = rescanNeeded
         events.stop()
         let startEventID = FSEventsStream.currentEventID
         let scannedJournal = journal(config.roots)
@@ -343,7 +357,7 @@ nonisolated package final class IndexWorker: @unchecked Sendable {
         discardQueuedWork()
         // Start listening from `startEventID` before scanning so changes during the scan buffer in `incoming`
         // instead of replaying from disk afterwards; a loss in this window is reported and waits like any later one.
-        startWatching(config, replay: .scan)
+        startWatching(config, replay: .monitoring)
         let fresh = IndexStore()
         fresh.write { $0.reserve(entries: IndexStore.estimatedEntries(under: config.roots)) }
         let scanner = IndexScanner(store: fresh, excluded: config.excluded, noiseFolders: config.noise, reads: reads) { [weak self] in
@@ -361,18 +375,19 @@ nonisolated package final class IndexWorker: @unchecked Sendable {
             }
         }
         progress.resume()
-        scanner.scan(roots.map { (id: $0.0, path: $0.1) }, qos: .default)
+        scanner.scan(roots.map { (id: $0.0, path: $0.1) }, threads: IndexScanner.maintenanceReaders, qos: .utility)
         progress.cancel()
         reporting.withLock { $0 = false }
         if scanner.isCancelled, pastQuitDeadline {
             events.stop()
             lastEventID = previousEventID
             pendingEventID = previousPendingID
-            rescanNeeded = previousRescanNeeded
             interrupted = true
             return
         }
         fresh.write { fresh in fresh.aggregate() }
+        repair = nil
+        repairGeneration = UUID()
         store = fresh
         dirty = true
         lastEventID = startEventID
@@ -396,7 +411,7 @@ nonisolated package final class IndexWorker: @unchecked Sendable {
                        waitingForHistory: watchesChanges, replay: replay)
         awaitingHistory = watchesChanges
         watchingFailed = false
-        guard watchesChanges else { publish(.ready); return }
+        guard watchesChanges else { finishUpdates(); return }
         publish(.updating)
         events.handler = { [weak self] batch in self?.receive(batch, generation: generation) }
         let started = startEvents?(config.roots, lastEventID) ?? events.start(paths: config.roots, since: lastEventID)
@@ -410,12 +425,11 @@ nonisolated package final class IndexWorker: @unchecked Sendable {
         pending.removeAll()
         hotFolders.removeAll()
         waitingTrees.removeAll()
-        rescanNeeded = false
         interrupted = false
     }
 
     private func finishUpdates() {
-        guard pending.isEmpty, !rescanNeeded, !interrupted, !lossRecovery.isWaiting else { return }
+        guard pending.isEmpty, repair == nil, !interrupted, !lossRecovery.isWaiting else { return }
         if watchingFailed { publish(.unavailable); return }
         guard !awaitingHistory else { return }
         publish(.ready)
@@ -483,24 +497,36 @@ nonisolated package final class IndexWorker: @unchecked Sendable {
     }
 
     private func save(includeDeferred: Bool = true) {
-        // An invalidated index must not be saved as current: the older file on disk replays the invalidating event
-        // at the next launch and rebuilds then. One that lost events is the same until its recovery begins.
-        guard !rescanNeeded, !lossRecovery.isWaiting else { return }
+        guard store != nil, config != nil else { return }
+        // Until recovery begins, the saved marker covers the entire uncertain interval.
+        if lossRecovery.isWaiting {
+            if needsLossMarker { persist() }
+            return
+        }
         // Trees still waiting for quiet stay waiting: the checkpoint is held behind them, so the next launch replays
         // their changes, and quit's deadline goes to the folders people look at.
         releaseDueTrees()
         // Apply events already received first, as far as quit's deadline allows. If catching up stops partway through
         // a batch, `lastEventID` stays at the previous completed batch while keeping the folder updates already made,
         // so the next launch replays the interrupted batch without redoing the rest.
-        if !pending.isEmpty, !interrupted { flush(includeDeferred: includeDeferred) }
+        while !pending.isEmpty, !interrupted {
+            flush(includeDeferred: includeDeferred)
+            if !includeDeferred { break }
+        }
         compactIfScheduled()
-        guard !rescanNeeded, let config, let store, dirty || !FileManager.default.fileExists(atPath: config.file.path) else { return }
+        persist()
+    }
+
+    private func persist() {
+        guard let config, let store, dirty || !FileManager.default.fileExists(atPath: config.file.path) else { return }
+        let checkpointRepair = lossRecovery.isWaiting ? repairCoveringNewGap(in: store) : repair
         do {
             try IndexPersistence.save(store, eventID: lastEventID, journal: followedJournal ?? [],
-                                      excluded: savedExcluded.sorted(), to: config.file, storage: config.storage) {
+                                      excluded: savedExcluded.sorted(), to: config.file, storage: config.storage, repair: checkpointRepair) {
                 if self.quitDeadline.withLock({ $0 == 0 }) { throw CancellationError() }
             }
             dirty = false
+            needsLossMarker = false
         } catch is CancellationError {
             // Retirement owns cleanup. The transaction has rolled back.
         } catch let failure as IndexDatabase.Failure where failure.isBusy {
@@ -508,6 +534,8 @@ nonisolated package final class IndexWorker: @unchecked Sendable {
             schedulePendingSave(after: max(Self.minimumSaveRetryInterval, saveInterval))
         } catch {
             log.error("Could not save index: \(error.localizedDescription)")
+            dirty = true
+            schedulePendingSave(after: max(Self.minimumSaveRetryInterval, saveInterval))
         }
     }
 
@@ -527,36 +555,32 @@ nonisolated package final class IndexWorker: @unchecked Sendable {
         pendingEventID = max(pendingEventID, delivery.lastID)
         if delivery.historyDone { awaitingHistory = false }
         if let event = delivery.invalidation {
-            if event.invalidatesIndex {
-                log.info("Event invalidates index: \(event.path) flags \(event.flags)")
-            } else if event.droppedEvents {
-                log.info("Filesystem events dropped (\(event.path) flags \(event.flags)); rebuilding index")
-            } else {
-                log.info("Replay exceeded event limit at \(event.id); rebuilding index")
-            }
-            rescanNeeded = true
-        }
-        if rescanNeeded {
-            publish(.updating)
-            flush(includeDeferred: true)
+            log.info("Checking watched roots after incomplete history at event \(event.id), flags \(event.flags)")
+            if let config { beginRepair(config) }
             return
         }
         if let loss = delivery.loss {
             waitToRecoverLostEvents(loss)
-        } else if delivery.historyDone {
+        } else if delivery.historyDone, !lossRecovery.isWaiting {
             lossRecovery.finishedReplay()
         }
         queueRefreshes(delivery)
     }
 
     private func waitToRecoverLostEvents(_ loss: IndexEventInbox.Loss) {
-        if !lossRecovery.isWaiting {
+        let first = !lossRecovery.isWaiting
+        if first {
             log.info("Filesystem events were lost; recovering once the reports stop")
             // The recovery that is coming replays or reads what changed in every tree, so the ones waiting for quiet
             // need no read of their own.
             waitingTrees.removeAll()
         }
         lossRecovery.reported(loss, now: now())
+        if first {
+            needsLossMarker = true
+            dirty = true
+            persist()
+        }
         publish(.updating)
         scheduleRecovery()
     }
@@ -571,24 +595,88 @@ nonisolated package final class IndexWorker: @unchecked Sendable {
     private func recoverLostEvents(id: UUID) {
         guard recoveryTimer?.id == id else { return }
         recoveryTimer = nil
+        guard quitDeadline.withLock({ $0 == nil }) else { return }
         // Asked before the last reports are heard, so nothing slow stands between hearing them and replacing the stream.
         let journalIsFollowed = watchesChanges && (config.map { isKeptNow(followedJournal, $0) } ?? false)
         // What arrived while the index was busy is dealt with first. A later report starts the wait again, and one
         // the journal cannot answer must be heard before the stream it came from is replaced.
         receivePendingEvents()
         guard lossRecovery.delayNanoseconds(now: now()) == 0 else { scheduleRecovery(); return }
-        guard !rescanNeeded, let config, case .replay(let eventID) = lossRecovery.recovery(
+        guard let config else { return }
+        guard case .replay(let eventID) = lossRecovery.recovery(
             from: recoveryPoints, journalIsFollowed: journalIsFollowed) else {
-            rebuildInstead()
+            beginRepair(config)
             return
         }
         replayJournal(from: eventID, config)
     }
 
-    /// Reads everything again, when what was lost cannot be replayed.
-    private func rebuildInstead() {
-        rescanNeeded = true
-        flush(includeDeferred: true)
+    private func repairCoveringNewGap(in store: IndexStore) -> IndexRepair {
+        let journal = followedJournal ?? []
+        guard let repair, repair.journal == journal else { return IndexRepair(journal: journal) }
+        return repair.coveringNewGap(entryCount: store.read { $0.count })
+    }
+
+    /// Subscribe before comparing the roots. A launch after any committed batch replays from
+    /// the saved position and resumes at its cursor in that same store.
+    private func beginRepair(_ config: IndexConfig) {
+        guard let store else { return }
+        events.stop()
+        discardQueuedWork()
+        lossRecovery.reset()
+        recoveryTimer = nil
+        repairGeneration = UUID()
+        lastEventID = FSEventsStream.currentEventID
+        pendingEventID = lastEventID
+        followedJournal = journal(config.roots)
+        let progress = repairCoveringNewGap(in: store)
+        log.info("Starting in-place index repair across \(config.roots.count) roots at entry \(progress.nextEntry)")
+        repair = progress
+        recoveryPoints.restart(at: lastEventID)
+        startWatching(config, replay: .monitoring)
+        dirty = true
+        persist()
+        scheduleRepair(after: 0)
+    }
+
+    private func continueRepair() {
+        guard !shouldStopRefresh, !lossRecovery.isWaiting, repair != nil else { return }
+        noticeMountedVolumes()
+        guard let config, let store, var progress = repair else { return }
+        if !watchingFailed { publish(.updating) }
+        let started = DispatchTime.now().uptimeNanoseconds
+        let batch = progress.batch(in: store, config: config)
+        var pass = IndexRefreshPass()
+        let next = reconciler.repair(batch, in: store, config: config, pass: &pass)
+        progress.advance(to: next, in: batch)
+        dirty = true
+        if pass.changes.hasChanges { onChange?(pass.changes) }
+        if !pass.interrupted, store.read({ progress.isFinished(entryCount: $0.count) }) {
+            repair = nil
+            persist()
+            log.info("Finished in-place index repair through entry \(progress.nextEntry)")
+            finishUpdates()
+        } else {
+            repair = progress
+            if pass.interrupted {
+                persist()
+                guard !shouldStopRefresh else { return }
+                if store.read({ $0.capacityExceeded }) { publish(.unavailable); return }
+                scheduleRepair(after: IndexLossRecovery.quietInterval)
+            } else {
+                schedulePendingSave(after: saveInterval)
+                let elapsed = DispatchTime.now().uptimeNanoseconds - started
+                scheduleRepair(after: batch.pause(afterNanoseconds: elapsed))
+            }
+        }
+    }
+
+    private func scheduleRepair(after delay: TimeInterval) {
+        let generation = repairGeneration
+        queue.asyncAfter(deadline: .now() + delay, qos: .utility, flags: .enforceQoS) { [weak self] in
+            guard let self, self.repairGeneration == generation else { return }
+            self.continueRepair()
+        }
     }
 
     /// Starts the event stream over from before the loss. What was applied since is replayed with what was lost,
@@ -600,15 +688,19 @@ nonisolated package final class IndexWorker: @unchecked Sendable {
         pendingEventID = eventID
         recoveryPoints.returned(to: eventID)
         lossRecovery.startedReplay()
-        startWatching(config, replay: .afterLoss)
+        startWatching(config, replay: .monitoring)
         guard !watchingFailed else {
             // Nothing will be replayed.
-            rebuildInstead()
+            beginRepair(config)
             return
         }
         // Commit the rewind with any outstanding changes. A checkpoint alone touches no column blocks.
         dirty = true
         save()
+        if repair != nil {
+            repairGeneration = UUID()
+            scheduleRepair(after: 0)
+        }
     }
 
     private func queueRefreshes(_ delivery: IndexEventInbox.Delivery) {
@@ -656,21 +748,29 @@ nonisolated package final class IndexWorker: @unchecked Sendable {
     private func scheduleFlush() {
         guard !hotFolders.flushScheduled else { return }
         hotFolders.flushScheduled = true
-        let qos: DispatchQoS = pending.hasDeep ? .default : .utility
-        let flags: DispatchWorkItemFlags = pending.hasDeep ? .enforceQoS : []
-        queue.asyncAfter(deadline: .now() + hotFolders.fastInterval, qos: qos, flags: flags) { [weak self] in
+        queue.asyncAfter(deadline: .now() + hotFolders.fastInterval, qos: .utility, flags: .enforceQoS) { [weak self] in
             guard let self else { return }
             self.hotFolders.flushScheduled = false
             self.flush(includeDeferred: false)
         }
     }
 
+    /// The remaining requests have already waited for the debounce. Yield the serial queue
+    /// between batches so that quit, configuration changes and new events get a turn.
+    private func scheduleNextBatch() {
+        guard !nextBatchScheduled else { return }
+        nextBatchScheduled = true
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.nextBatchScheduled = false
+            self.flush()
+        }
+    }
+
     private func scheduleDeferredFlush() {
         guard !hotFolders.deferredFlushScheduled else { return }
         hotFolders.deferredFlushScheduled = true
-        let qos: DispatchQoS = pending.hasDeep ? .default : .utility
-        let flags: DispatchWorkItemFlags = pending.hasDeep ? .enforceQoS : []
-        queue.asyncAfter(deadline: .now() + hotFolders.deferredDelay, qos: qos, flags: flags) { [weak self] in
+        queue.asyncAfter(deadline: .now() + hotFolders.deferredDelay, qos: .utility, flags: .enforceQoS) { [weak self] in
             guard let self else { return }
             self.hotFolders.deferredFlushScheduled = false
             self.flush(includeDeferred: true)
@@ -681,16 +781,6 @@ nonisolated package final class IndexWorker: @unchecked Sendable {
         defer {
             scheduleWaitingTrees()
             finishUpdates()
-        }
-        if rescanNeeded {
-            pending.removeAll()
-            // Quitting: no full scan now (the next launch replays the invalidating event and rescans).
-            if quitDeadline.withLock({ $0 != nil }) {
-                interrupted = true
-                return
-            }
-            rebuild()
-            return
         }
         // What was queued before a volume was mounted is not read on it either.
         noticeMountedVolumes()
@@ -706,6 +796,7 @@ nonisolated package final class IndexWorker: @unchecked Sendable {
         var setAside: [IndexRefreshTree.Entry] = []
         var deferredDeep: Set<String> = []
         var changed = false
+        var processed = 0
         for (index, entry) in entries.enumerated() {
             let path = entry.path
             let refresh = entry.refresh
@@ -727,11 +818,20 @@ nonisolated package final class IndexWorker: @unchecked Sendable {
             }
             guard let (id, target, inWaitingTree) = resolved else { continue }
             if pass.covers(target) { continue }
+            // Many vanished paths can resolve to one surviving parent. A complete listing
+            // already answered each of those requests without consuming another batch slot.
+            if pass.hasListedFull(id), !pass.hasFailed(target), target != path || !refresh.isDeep { continue }
             if !includeDeferred, target != path, !pass.hasListedFull(id), isHot(path: target, now: nowNs) || Self.isCovered(target, by: deferredDeep) {
                 pending.insert(path, refresh, eventID: entry.firstEventID)
                 if refresh.isDeep { deferredDeep.insert(path) }
                 continue
             }
+            if processed == Self.foldersPerFlush {
+                restoreUnfinished(entries[index...])
+                scheduleNextBatch()
+                break
+            }
+            processed += 1
             let metBefore = pass.setAside.count
             // A tree released for reading is read whole; any other deep read leaves the trees below it waiting.
             if reconciler.refreshFolder(id, target, deep: refresh.isDeep && target == path,
@@ -862,7 +962,7 @@ nonisolated package final class IndexWorker: @unchecked Sendable {
     /// Deleted entries are only flagged; when they pile up (caches, build folders and node_modules churn), memory,
     /// the saved file and every search grow with them. Past a quarter of the index, rebuild it without them.
     private func compactIfNeeded() {
-        guard let store else { return }
+        guard repair == nil, let store else { return }
         let (total, deleted) = store.read { store in (store.count, store.deletedCount()) }
         guard deleted >= 50_000, deleted * 4 >= total else { return }
         compact()
@@ -877,13 +977,13 @@ nonisolated package final class IndexWorker: @unchecked Sendable {
 
     /// A save compacts first when one is due, so the file it writes is already the smaller index.
     private func compactIfScheduled() {
-        guard compactionScheduled else { return }
+        guard repair == nil, compactionScheduled else { return }
         compactionScheduled = false
         compact()
     }
 
     private func compact() {
-        guard let store else { return }
+        guard repair == nil, let store else { return }
         let (total, deleted) = store.read { store in (store.count, store.deletedCount()) }
         guard deleted > 0 else { return }
         let fresh = store.read { store in store.compacted() }

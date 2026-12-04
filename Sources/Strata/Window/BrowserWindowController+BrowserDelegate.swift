@@ -7,6 +7,13 @@ extension BrowserWindowController: BrowserViewControllerDelegate {
         navigate(to: url)
     }
 
+    func browserOpenEnclosingFolder(_ browser: BrowserViewController) -> Bool {
+        guard !isClosed, let owner = panes.first(where: { $0.browser === browser }), case .folder = owner.destination else { return false }
+        activate(owner)
+        goToEnclosingFolder(nil)
+        return true
+    }
+
     func browser(_ browser: BrowserViewController, showArchiveCopy folder: URL) {
         // An archive opens in the pane that asked for it, even if the other pane was focused meanwhile.
         guard !isClosed, let owner = panes.first(where: { $0.browser === browser }) else { return }
@@ -72,7 +79,7 @@ extension BrowserWindowController: BrowserViewControllerDelegate {
     }
 
     func browserSelectionDidChange(_ browser: BrowserViewController) {
-        invalidateImageComparisonIfNeeded()
+        invalidateComparisonsIfNeeded()
         if browser === pane.browser { refreshPanels() }
     }
 
@@ -81,11 +88,11 @@ extension BrowserWindowController: BrowserViewControllerDelegate {
     }
 
     func browserContentDidChange(_ browser: BrowserViewController) {
-        invalidateImageComparisonIfNeeded()
+        invalidateComparisonsIfNeeded()
         if browser === pane.browser {
             refreshPanels()
         } else if let owner = panes.first(where: { $0.browser === browser }) {
-            owner.host.setStatus(isDualPane ? browser.statusText : nil)
+            owner.host.setStatus(isDualPane ? browser.footer : nil)
         }
         updateHeaders()
     }

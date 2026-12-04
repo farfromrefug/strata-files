@@ -535,6 +535,41 @@
     "tests": "PlanSafetyTests"
   },
   {
+    "file": "Strata/Dev/ProjectActions.swift",
+    "find": "        } else if !store.isEnabled && GitRunner.isAvailable {",
+    "replace": "        } else if !store.isEnabled && !GitRunner.isAvailable {",
+    "rule": "Git cleanup offers folders while tracking is disabled",
+    "tests": "GitIntegrationSettingTests/projectCleanupOffersNothingWhileGitCannotSayWhatItTracks"
+  },
+  {
+    "file": "Strata/Dev/GitStatusStore.swift",
+    "find": "        self.generation == generation && !Task.isCancelled",
+    "replace": "        !Task.isCancelled",
+    "rule": "Git cleanup confirmation survives an off-on cycle",
+    "tests": "GitIntegrationSettingTests/aCleanupConfirmationRechecksGitAndEachSelectedFolder"
+  },
+  {
+    "file": "Strata/Dev/ProjectActions.swift",
+    "find": "            case .unverified: return []",
+    "replace": "            case .unverified: break",
+    "rule": "Git cleanup confirmation accepts unverifiable repository metadata",
+    "tests": "GitIntegrationSettingTests/aCleanupConfirmationRefusesUnreadableRepositoryMetadata"
+  },
+  {
+    "file": "Strata/Dev/ProjectActions.swift",
+    "find": "                      tracked.isEmpty else { return [] }",
+    "replace": "                      !tracked.contains(\"\") else { return [] }",
+    "rule": "Git cleanup confirmation accepts newly tracked folders",
+    "tests": "GitIntegrationSettingTests/aCleanupConfirmationRechecksGitAndEachSelectedFolder"
+  },
+  {
+    "file": "Strata/Dev/ProjectActions.swift",
+    "find": "            return current.artifactIdentities[url] == original",
+    "replace": "            return current.artifactIdentities[url] != nil",
+    "rule": "Git cleanup confirmation accepts a replacement directory",
+    "tests": "GitIntegrationSettingTests/aCleanupConfirmationRefusesAReplacementAtTheSamePath"
+  },
+  {
     "file": "Strata/Dev/ProjectDetector.swift",
     "find": "                guard isRealDirectory(step.path) else { return }",
     "replace": "",
@@ -560,7 +595,7 @@
     "find": "return canAsk ? .ask : .upload(skipping: Set(clashing))",
     "replace": "return canAsk ? .ask : .upload(skipping: [])",
     "rule": "An upload replaces taken names when there's no window to ask in",
-    "tests": "RemoteFilesTests/copyingOnto"
+    "tests": "ServerSafetyTests/copyingOnto"
   },
   {
     "file": "Strata/Remote/RemoteSession.swift",
@@ -589,6 +624,77 @@
     "replace": "        for item in try await client.listAll(prefix) {",
     "rule": "An S3 delete trusts a listing that ignores the prefix",
     "tests": "S3Tests/deletingAFolder"
+  },
+  {
+    "rule": "SFTP editor safety ignores an equal-size change with a preserved timestamp",
+    "edits": [
+      {
+        "find": "guard try Self.version(remotePath, client: client, stop: stop) == expected else",
+        "replace": "guard true else"
+      },
+      {
+        "find": "guard try Self.version(transaction.previous, client: client, stop: stop) == expected else",
+        "replace": "guard true else"
+      }
+    ],
+    "tests": "SFTPEditTests/equalSizeAndTimestampChanges",
+    "file": "Strata/Remote/SFTPEditDocument.swift"
+  },
+  {
+    "rule": "SFTP editor safety replaces the third writer who arrived during installation",
+    "find": "try client.rename(staged, to: original)",
+    "replace": "try client.replace(original, with: staged)",
+    "tests": "SFTPEditTests/aThirdWriterDuringInstallation",
+    "file": "Strata/Remote/SFTPEditDocument.swift"
+  },
+  {
+    "rule": "SFTP editor safety cleanup removes a replacement draft",
+    "find": "chosen.identity == draftIdentity else { return }",
+    "replace": "true else { return }",
+    "tests": "SFTPEditTests/unopenedDraftCleanupLeavesAReplacement",
+    "file": "Strata/Remote/SFTPEditDocument.swift"
+  },
+  {
+    "rule": "Server workflow safety preserves an occupied SFTP staging name on failure",
+    "file": "Strata/Remote/SFTPEditDocument.swift",
+    "find": "// SFTP v3 cannot unlink by handle.",
+    "replace": "try? client.removeFile(staged) //",
+    "tests": "SFTPEditTests/occupiedStagingNameSurvivesARefusedExclusiveUpload"
+  },
+  {
+    "rule": "Server workflow safety applies SFTP permissions only through the open handle",
+    "file": "Strata/Connections/SFTPClient.swift",
+    "find": "request(.fsetstat) { $0.bytes(handle);",
+    "replace": "request(.setstat) { $0.string(path);",
+    "tests": "SFTPEditTests/exclusiveUploadSetsPermissionsOnItsHandleWhenTheNameChanges"
+  },
+  {
+    "rule": "S3 transport cancellation ends active network requests on disconnect",
+    "file": "Strata/Remote/S3Client.swift",
+    "find": "pending?.values.forEach { $0() }",
+    "replace": "_ = pending",
+    "tests": "S3UploadResponseTests/closingAnAccountStopsItsActiveBucketUploadAndRefusesNewRequests"
+  },
+  {
+    "rule": "Server workflow safety blocks retired S3 bucket clients before starting object requests",
+    "file": "Strata/Remote/S3Account.swift",
+    "find": "nonisolated func close() { client.close() }",
+    "replace": "nonisolated func close() {}",
+    "tests": "S3UploadResponseTests/closingAnAccountStopsItsActiveBucketUploadAndRefusesNewRequests"
+  },
+  {
+    "rule": "SFTP editor safety loses writes through another editor’s still-open handle",
+    "find": "return .published(revision, previous: previous)",
+    "replace": "try client.removeFile(previous)\n            return .published(revision, previous: previous)",
+    "tests": "SFTPEditTests/editorReplacementsPublishOnce",
+    "file": "Strata/Remote/SFTPEditDocument.swift"
+  },
+  {
+    "file": "Strata/Remote/RemoteFiles.swift",
+    "find": "for (_, target) in removals where target.server.browsesBuckets {",
+    "replace": "for (_, target) in removals where target.server.browsesBuckets && target.path == \"/\" {",
+    "rule": "S3 account preflight deletes an object before noticing a protected bucket",
+    "tests": "S3Tests/protectedBucketsRefuseEntireOperationsBeforeConnecting"
   },
   {
     "file": "Strata/Remote/RemoteSession.swift",
@@ -875,8 +981,8 @@
   },
   {
     "file": "Strata/Dev/GitRepository.swift",
-    "find": "        return execute(hardening + overrides + arguments, in: directory, timeout: timeout, start: start)",
-    "replace": "        return execute(hardening + arguments, in: directory, timeout: timeout, start: start)",
+    "find": "        return await execute(hardening + overrides + arguments, in: directory, timeout: timeout, start: start)",
+    "replace": "        return await execute(hardening + arguments, in: directory, timeout: timeout, start: start)",
     "rule": "A browsed repository's filter drivers run",
     "tests": "GitSafetyTests"
   },
@@ -2419,8 +2525,8 @@
   },
   {
     "file": "Strata/Connections/RemoteKeychain.swift",
-    "find": "kSecAttrLabel as String: \"Strata S3: \\(server.bucket ?? server.host)\"]",
-    "replace": "kSecAttrLabel as String: \"Strata S3: \\(server.bucket ?? server.host)\", kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlocked]",
+    "find": "kSecAttrLabel as String: \"\\(Self.service(server)): \\(server.bucket.flatMap { $0.isEmpty ? nil : $0 } ?? server.host)\"]",
+    "replace": "kSecAttrLabel as String: \"\\(Self.service(server)): \\(server.bucket.flatMap { $0.isEmpty ? nil : $0 } ?? server.host)\", kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlocked]",
     "rule": "Remote credentials preserves an existing item’s native protection",
     "tests": "RemoteKeychainTests/creationAndReplacementKeepExactIdentityAndNativeProtection"
   },
@@ -2454,15 +2560,15 @@
   },
   {
     "file": "Strata/Remote/RemoteConnections.swift",
-    "find": "if server.kind == .s3 { _ = try await backend.list(\"/\") }",
+    "find": "if server.usesKeychain { _ = try await backend.list(server.kind == .ftp ? server.path ?? \"/\" : \"/\") }",
     "replace": "// Skip bucket verification.",
     "rule": "Staged connections verify bucket access before saving credentials",
     "tests": "RemoteConnectionTests/failuresAndCancellationNeverPublishProposedSecretsOrDisconnectTheWorkingServer"
   },
   {
     "file": "Strata/Remote/RemoteConnections.swift",
-    "find": "defer { if current[server.id]?.id == id { current[server.id] = nil } }",
-    "replace": "defer { current[server.id] = nil }",
+    "find": "removeCredentialCheck(id, for: server.id)\n                if current[server.id]?.id == id { current[server.id] = nil }",
+    "replace": "removeCredentialCheck(id, for: server.id)\n                current[server.id] = nil",
     "rule": "Staged connections late completion cannot erase the newer request",
     "tests": "RemoteConnectionTests/cancelledAttemptsCannotOverwriteOrDisconnectTheirReplacementInEitherCompletionOrder"
   },
@@ -3000,7 +3106,7 @@
   },
   {
     "file": "Strata/Remote/RemoteServices.swift",
-    "find": "try await connector.connect(server, server.kind == .s3 ? credentials.secret(for: server) : nil)",
+    "find": "try await connector.connect(server, server.usesKeychain ? credentials.secret(for: server) : nil)",
     "replace": "try await connector.connect(server, nil)",
     "rule": "Remote environment automatic connections use their own credentials",
     "tests": "RemoteEnvironmentTests/browsingAndRemovalKeepMatchingIDsInSeparateEnvironments"
@@ -3843,7 +3949,7 @@
   },
   {
     "file": "Strata/Window/BrowserWindowController+Servers.swift",
-    "find": "        controller.onConnected = { [weak self, weak origin] mounted in\n            guard let self, !isClosed, let origin, panes.contains(where: { $0 === origin }) else { return }\n            go(.folder(mounted.lexicallyStandardized), in: origin)\n        }\n        controller.onServer = { [weak self, weak origin] server in\n            guard let self, let origin else { return }\n            openServer(server, in: origin)\n        }",
+    "find": "        controller.onConnected = { [weak self, weak origin] mounted in\n            guard let self, !isClosed, let origin, origin.browser.navigationRevision == revision, panes.contains(where: { $0 === origin }) else { return }\n            go(.folder(mounted.lexicallyStandardized), in: origin)\n        }\n        controller.onServer = { [weak self, weak origin] server in\n            guard let self, !isClosed, let origin, origin.browser.navigationRevision == revision, panes.contains(where: { $0 === origin }) else { return }\n            openServer(server, in: origin)\n        }",
     "replace": "        controller.onConnected = { [weak self] mounted in\n            self?.navigate(to: mounted)\n        }\n        controller.onServer = { [weak self] server in\n            self?.openServer(server)\n        }",
     "rule": "Async action context ownership Connect to Server sheet navigates the currently focused pane instead of its originating pane",
     "tests": "AsyncActionContextTests/connectToServerKeepsItsOriginatingPaneAcrossFocusChangesAndIgnoresClosedPanes"
@@ -8545,9 +8651,9 @@
   {
     "file": "Strata/Sidebar/SidebarViewController.swift",
     "rule": "Sidebar selection: duplicate destinations retain the section the user chose",
-    "find": "            chosenRow = (section.id, item.target)",
+    "find": "            chosenRow = (item.selectionGroup(in: section), item.target)",
     "replace": "",
-    "tests": "SidebarSelectionTests/duplicateLocationsKeepTheChosenSectionAcrossNavigationAndRebuilds"
+    "tests": "SidebarSelectionTests/duplicateLocationsKeepTheChosenSectionAcrossNavigationAndRebuilds|SidebarDevicesSectionTests/aSelectedDiskFollowsItsSectionEvenWhenTheSameFolderIsAFavorite"
   },
   {
     "file": "Strata/Sidebar/SidebarViewController.swift",
@@ -9557,7 +9663,7 @@
   },
   {
     "file": "Strata/Index/IndexEventInbox.swift",
-    "find": "guard !state.waitingForHistory || state.historyDone || state.invalidation != nil else { return false }",
+    "find": "guard !state.waitingForHistory || state.historyDone || state.invalidation != nil || state.loss?.journalIsIncomplete == true else { return false }",
     "replace": "guard true else { return false }",
     "rule": "Index replay starts scans before historical batches finish",
     "tests": "IndexEventInboxTests/replayStaysBounded|IndexWorkerTests/replayBatchesWait"
@@ -9718,24 +9824,24 @@
   },
   {
     "file": "Strata/Index/IndexEventInbox.swift",
-    "find": "                    if state.waitingForHistory, !state.historyDone, state.canRebuild, state.replay == .launch {",
+    "find": "                    if state.waitingForHistory, !state.historyDone, state.canInvalidateReplay, state.replay == .launch {",
     "replace": "                    if false {",
-    "rule": "Dropped FSEvents during replay escalate immediately to a full rebuild",
-    "tests": "IndexEventInboxTests/anInvalidatedRootDoesNotWaitForAReplayThatMayNeverFinish|IndexWorkerTests/droppedEventsDuringReplayRebuildImmediatelyWithoutLoopingIntoASecondRebuild"
+    "rule": "Dropped events in a launch replay immediately verify the watched roots",
+    "tests": "IndexEventInboxTests/anInvalidatedRootDoesNotWaitForAReplayThatMayNeverFinish|IndexWorkerTests/droppedEventsDuringReplayRepairImmediatelyWithoutReplacingTheStore"
   },
   {
     "file": "Strata/Index/IndexWorker.swift",
-    "find": "        startWatching(config, replay: .scan)",
-    "replace": "        startWatching(config, replay: .launch)",
-    "rule": "A dropped event during post-rebuild catch-up does not start a second full rebuild",
-    "tests": "IndexWorkerTests/droppedEventsDuringReplayRebuildImmediatelyWithoutLoopingIntoASecondRebuild"
+    "find": "        repair = progress\n        recoveryPoints.restart(at: lastEventID)\n        startWatching(config, replay: .monitoring)",
+    "replace": "        repair = progress\n        recoveryPoints.restart(at: lastEventID)\n        startWatching(config, replay: .launch)",
+    "rule": "A loss reported while verifying the roots waits for quiet",
+    "tests": "IndexWorkerTests/droppedEventsDuringReplayRepairImmediatelyWithoutReplacingTheStore"
   },
   {
     "file": "Strata/Index/IndexEventInbox.swift",
-    "find": "                if state.waitingForHistory, !state.historyDone, state.canRebuild, state.replay != .scan {",
-    "replace": "                if false {",
-    "rule": "Replay event budget escalates huge historical replays to an immediate rebuild",
-    "tests": "IndexEventInboxTests/anInvalidatedRootDoesNotWaitForAReplayThatMayNeverFinish"
+    "find": "                if state.excluded.covers(path) { continue }",
+    "replace": "                // Queue excluded events too.",
+    "rule": "Excluded events consume no replay work",
+    "tests": "IndexEventInboxTests/excludedItemEventsNeverRefreshTheirParentOrHideLookalikes"
   },
   {
     "file": "Strata/Index/IndexWorker.swift",
@@ -9816,9 +9922,9 @@
   },
   {
     "file": "Strata/Index/IndexWorker.swift",
-    "find": "        if scanner.isCancelled, pastQuitDeadline {\n            events.stop()\n            lastEventID = previousEventID\n            pendingEventID = previousPendingID\n            rescanNeeded = previousRescanNeeded\n            interrupted = true\n            return\n        }",
+    "find": "        if scanner.isCancelled, pastQuitDeadline {\n            events.stop()\n            lastEventID = previousEventID\n            pendingEventID = previousPendingID\n            interrupted = true\n            return\n        }",
     "replace": "        if scanner.isCancelled, pastQuitDeadline {\n            interrupted = true\n            return\n        }",
-    "rule": "A rebuild cancelled at quit restores the previous event checkpoint and rescan state",
+    "rule": "A rebuild cancelled at quit restores the previous event checkpoint",
     "tests": "IndexWorkerTests/scannerPreservesCallerPriorityAndCancelledRebuildsKeepThePreviousCheckpoint"
   },
   {
@@ -9830,10 +9936,17 @@
   },
   {
     "file": "Strata/Index/IndexWorker.swift",
-    "find": "        let qos: DispatchQoS = pending.hasDeep ? .default : .utility\n        let flags: DispatchWorkItemFlags = pending.hasDeep ? .enforceQoS : []\n        queue.asyncAfter(deadline: .now() + hotFolders.fastInterval, qos: qos, flags: flags)",
-    "replace": "        queue.asyncAfter(deadline: .now() + hotFolders.fastInterval)",
-    "rule": "Deep folder refreshes reconcile at default QoS instead of utility",
+    "find": "        queue.asyncAfter(deadline: .now() + hotFolders.fastInterval, qos: .utility, flags: .enforceQoS)",
+    "replace": "        queue.asyncAfter(deadline: .now() + hotFolders.fastInterval, qos: .default, flags: .enforceQoS)",
+    "rule": "Background index priority keeps deep folder refreshes at utility QoS",
     "tests": "IndexWorkerTests/deepRefreshReadsSiblingSubtreesInParallelAndIntegratesLargeNewSubtrees"
+  },
+  {
+    "file": "Strata/Index/IndexWorker.swift",
+    "find": "threads: IndexScanner.maintenanceReaders, qos: .utility",
+    "replace": "threads: IndexScanner.performanceCores, qos: .default",
+    "rule": "Background index readers keep the cold scan within its utility budget",
+    "tests": "IndexRepairTests/backgroundIndexingBoundsItsReadersAndRecoveryYieldsBetweenDirectoryBatches"
   },
   {
     "file": "Strata/Browser/BrowserViewController+Modes.swift",
@@ -9900,8 +10013,8 @@
   },
   {
     "file": "Strata/Index/IndexWorker.swift",
-    "find": "        guard pending.isEmpty, !rescanNeeded, !interrupted, !lossRecovery.isWaiting else { return }",
-    "replace": "        guard pending.isEmpty, waitingTrees.isEmpty, !rescanNeeded, !interrupted, !lossRecovery.isWaiting else { return }",
+    "find": "        guard pending.isEmpty, repair == nil, !interrupted, !lossRecovery.isWaiting else { return }",
+    "replace": "        guard pending.isEmpty, waitingTrees.isEmpty, repair == nil, !interrupted, !lossRecovery.isWaiting else { return }",
     "rule": "Busy indexing: waiting dependency work does not keep the index updating",
     "tests": "IndexBusyTreesTests/sourceChangesFinishUpdatingWhileDependencyWorkWaits"
   },
@@ -9928,15 +10041,15 @@
   },
   {
     "file": "Strata/Index/IndexWorker.swift",
-    "find": "        lossRecovery.reset()",
-    "replace": "        // Keep waiting to recover after a rebuild.",
+    "find": "        lossRecovery.reset()\n        recoveryTimer = nil\n        recoveryPoints.restart(at: startEventID)",
+    "replace": "        recoveryTimer = nil\n        recoveryPoints.restart(at: startEventID)",
     "rule": "Lost events: a rebuild ends the wait, so one loss is recovered once",
     "tests": "IndexLossRecoveryTests/aRebuildForAnotherReasonEndsTheWaitSoItsTimerScansNothing|IndexLossRecoveryTests/lostEventsWaitForTheReportsToStopThenRecoverOnce"
   },
   {
     "file": "Strata/Index/IndexWorker.swift",
-    "find": "        guard !rescanNeeded, !lossRecovery.isWaiting else { return }",
-    "replace": "        guard !rescanNeeded else { return }",
+    "find": "        let checkpointRepair = lossRecovery.isWaiting ? repairCoveringNewGap(in: store) : repair",
+    "replace": "        let checkpointRepair = repair",
     "rule": "Lost events: an index that lost events is not saved as current until its recovery begins",
     "tests": "IndexLossRecoveryTests/lostEventsWaitForTheReportsToStopThenRecoverOnce|IndexLossRecoveryTests/quittingWhileWaitingScansNothingAndSavesNothingAsCurrent"
   },
@@ -10008,7 +10121,7 @@
     "find": "        firstArrival = min(firstArrival ?? loss.arrived, loss.arrived)",
     "replace": "        firstArrival = now",
     "rule": "Lost events: the replay's restart point is judged by when the first report arrived, not when it was dealt with",
-    "tests": "IndexLossRecoveryTests/aLossIsReplayedFromBeforeItArrivedOnceAndRebuiltWhenTheJournalCannotBeTrusted"
+    "tests": "IndexLossRecoveryTests/aLossIsReplayedFromBeforeItArrivedOnceAndRepairedWhenTheJournalCannotBeTrusted"
   },
   {
     "file": "Strata/Index/IndexWorker.swift",
@@ -10021,26 +10134,33 @@
     "file": "Strata/Index/IndexLossRecovery.swift",
     "find": "        guard journalIsFollowed, !replaying, !journalIsIncomplete, let firstArrival,",
     "replace": "        guard journalIsFollowed, !journalIsIncomplete, let firstArrival,",
-    "rule": "Lost events: a replay that loses events as well is rebuilt, not replayed again",
-    "tests": "IndexLossRecoveryTests/aLossDuringTheReplayIsRebuiltOnceItsReportsStop|IndexLossRecoveryTests/aLossIsReplayedFromBeforeItArrivedOnceAndRebuiltWhenTheJournalCannotBeTrusted"
+    "rule": "Lost events: a replay that loses events as well is repaired, not replayed again",
+    "tests": "IndexLossRecoveryTests/aLossDuringTheReplayIsRepairedOnceItsReportsStop|IndexLossRecoveryTests/aLossIsReplayedFromBeforeItArrivedOnceAndRepairedWhenTheJournalCannotBeTrusted"
   },
   {
     "file": "Strata/Index/IndexEventInbox.swift",
     "find": "                        if event.droppedByKernel { loss.journalIsIncomplete = true }",
     "replace": "                        // The journal holds what the kernel dropped.",
-    "rule": "Lost events: a loss the kernel dropped before it was recorded is rebuilt, since the journal lacks it",
-    "tests": "IndexLossRecoveryTests/aLossTheJournalNeverHeldIsRebuilt|IndexEventInboxTests/aLossSaysWhenItsFirstReportArrivedAndWhetherTheJournalHoldsTheEvents"
+    "rule": "Lost events: a loss the kernel dropped before it was recorded is repaired, since the journal lacks it",
+    "tests": "IndexLossRecoveryTests/aLossTheJournalNeverHeldIsRepaired|IndexEventInboxTests/aLossSaysWhenItsFirstReportArrivedAndWhetherTheJournalHoldsTheEvents"
   },
   {
     "file": "Strata/Index/IndexWorker.swift",
-    "find": "        startWatching(config, replay: .afterLoss)",
-    "replace": "        startWatching(config, replay: .scan)",
-    "rule": "Lost events: a replay of more events than the launch replay's limit is rebuilt",
-    "tests": "IndexLossRecoveryTests/aReplayOfMoreEventsThanItsLimitIsRebuilt"
+    "find": "        return repair.coveringNewGap(entryCount: store.read { $0.count })",
+    "replace": "        return IndexRepair(journal: journal)",
+    "rule": "Repeated kernel drops keep later folders moving during repair and across restart",
+    "tests": "IndexRepairTests/repeatedKernelDropsReachLaterFoldersThenRepairEarlierChanges"
   },
   {
     "file": "Strata/Index/IndexWorker.swift",
-    "find": "        } else if delivery.historyDone {\n            lossRecovery.finishedReplay()",
+    "find": "        let batch = progress.batch(in: store, config: config)",
+    "replace": "        progress = IndexRepair(journal: progress.journal, nextEntry: store.read { $0.count })\n        let batch = progress.batch(in: store, config: config)",
+    "rule": "Index gap repair visits the saved directory before advancing its cursor",
+    "tests": "IndexRepairTests/quittingDuringKernelLossRepairResumesFromItsSavedDirectory"
+  },
+  {
+    "file": "Strata/Index/IndexWorker.swift",
+    "find": "        } else if delivery.historyDone, !lossRecovery.isWaiting {\n            lossRecovery.finishedReplay()",
     "replace": "        } else if false {\n            lossRecovery.finishedReplay()",
     "rule": "Lost events: after a replay that arrived whole, a later loss is replayed as well",
     "tests": "IndexLossRecoveryTests/lostEventsAreReplayedFromTheJournalSinceAMinuteBeforeTheLossWithoutARebuild"
@@ -10070,15 +10190,15 @@
     "file": "Strata/Index/IndexWorker.swift",
     "find": "        guard let current = self.journal(config.roots) else { return false }",
     "replace": "        guard let current = self.journal(config.roots) else { return journal == nil }",
-    "rule": "Lost events: a loss on a volume the system keeps no journal for is rebuilt, not replayed",
-    "tests": "IndexLossRecoveryTests/aLossOnAVolumeTheSystemKeepsNoJournalForIsRebuilt"
+    "rule": "Lost events: a loss on a volume the system keeps no journal for is repaired, not replayed",
+    "tests": "IndexLossRecoveryTests/aLossOnAVolumeTheSystemKeepsNoJournalForIsRepaired"
   },
   {
     "file": "Strata/Index/IndexLossRecovery.swift",
     "find": "        guard journalIsFollowed, !replaying, !journalIsIncomplete, let firstArrival,",
     "replace": "        guard !replaying, !journalIsIncomplete, let firstArrival,",
     "rule": "Lost events: a journal that is no longer the one the index follows is never replayed",
-    "tests": "IndexLossRecoveryTests/aLossOnAVolumeTheSystemKeepsNoJournalForIsRebuilt|IndexLossRecoveryTests/aLossIsReplayedFromBeforeItArrivedOnceAndRebuiltWhenTheJournalCannotBeTrusted"
+    "tests": "IndexLossRecoveryTests/aLossOnAVolumeTheSystemKeepsNoJournalForIsRepaired|IndexLossRecoveryTests/aLossIsReplayedFromBeforeItArrivedOnceAndRepairedWhenTheJournalCannotBeTrusted"
   },
   {
     "file": "Strata/Index/FSEventsStream.swift",
@@ -10089,15 +10209,15 @@
   },
   {
     "file": "Strata/Index/IndexWorker.swift",
-    "find": "        dirty = true\n        save()\n    }",
-    "replace": "        save()\n    }",
+    "find": "        dirty = true\n        save()\n        if repair != nil {",
+    "replace": "        save()\n        if repair != nil {",
     "rule": "Lost events: the saved index stops claiming more than the replay's start even when nothing else changed",
     "tests": "IndexLossRecoveryTests/aReplayIsSavedAtOnceAndOnlyAsFarAsItStartsEvenWhenNothingElseChanged"
   },
   {
     "file": "Strata/Index/IndexWorker.swift",
-    "find": "        dirty = true\n        save()\n    }",
-    "replace": "        dirty = true\n    }",
+    "find": "        dirty = true\n        save()\n        if repair != nil {",
+    "replace": "        dirty = true\n        if repair != nil {",
     "rule": "Lost events: the index is saved when its replay starts, not at the next save",
     "tests": "IndexLossRecoveryTests/aReplayIsSavedAtOnceAndOnlyAsFarAsItStartsEvenWhenNothingElseChanged"
   },
@@ -10110,10 +10230,10 @@
   },
   {
     "file": "Strata/Index/IndexWorker.swift",
-    "find": "            // Nothing will be replayed.\n            rebuildInstead()",
+    "find": "            // Nothing will be replayed.\n            beginRepair(config)",
     "replace": "            // Nothing will be replayed.",
-    "rule": "Lost events: a replay whose event stream cannot be started is rebuilt",
-    "tests": "IndexLossRecoveryTests/aReplayWhoseEventStreamCannotBeStartedIsRebuilt"
+    "rule": "Lost events: a replay whose event stream cannot be started is repaired",
+    "tests": "IndexLossRecoveryTests/aReplayWhoseEventStreamCannotBeStartedIsRepaired"
   },
   {
     "file": "Strata/Index/IndexWorker.swift",
@@ -10133,8 +10253,8 @@
     "file": "Strata/Index/IndexWorker.swift",
     "find": "        return current == journal",
     "replace": "        return true",
-    "rule": "Lost events: a loss after the journal was replaced is rebuilt, since the new journal holds nothing from before it",
-    "tests": "IndexLossRecoveryTests/aLossAfterTheJournalWasReplacedIsRebuilt"
+    "rule": "Lost events: a loss after the journal was replaced is repaired, since the new journal holds nothing from before it",
+    "tests": "IndexLossRecoveryTests/aLossAfterTheJournalWasReplacedIsRepaired"
   },
   {
     "file": "Strata/Index/IndexWorker.swift",
@@ -10145,8 +10265,8 @@
   },
   {
     "file": "Strata/Index/IndexWorker.swift",
-    "find": "        guard !watchesChanges || isKeptNow(header.journal, config) else {",
-    "replace": "        guard true else {",
+    "find": "            if needsRepair {",
+    "replace": "            if false {",
     "rule": "The index at launch: what changed while it was not running is asked only of the journal it was saved with",
     "tests": "IndexJournalTests/aLaunchReplaysOnlyFromTheJournalItsIndexWasSavedWithAndScansOtherwise"
   },
@@ -10166,14 +10286,14 @@
   },
   {
     "file": "Strata/Index/IndexPersistence.swift",
-    "find": "journal.count <= 10_000",
-    "replace": "journal.count <= 10_001",
+    "find": "version == expectedVersion, journal.count <= 10_000",
+    "replace": "version == expectedVersion, journal.count <= 10_001",
     "rule": "The saved index: a header naming more journals than its limit is rejected",
     "tests": "IndexPersistenceSafetyTests/theJournalAnIndexFollowedIsSavedWithItAndTooManyAreRejected"
   },
   {
     "file": "Strata/Index/FileIndex.swift",
-    "find": "        IndexPersistence.removeSuperseded(in: storage)\n        return IndexConfig",
+    "find": "        IndexPersistence.removeSuperseded(in: storage, preservingImport: true)\n        return IndexConfig",
     "replace": "        return IndexConfig",
     "rule": "The saved index: the files of formats no copy still reads are removed",
     "tests": "IndexWorkerTests/anIndexRemovesTheFilesOfFormatsNoCopyStillReadsAndNothingElse|IndexWorkerTests/removingAnEarlierFormatsFileNeverRemovesWhatALinkInItsPlacePointsTo"
@@ -11890,6 +12010,27 @@
     "tests": "VolumeEjectorTests/eachDiskIsHandedToMacOSOnceUntilItAnswersAndAnEjectedOneStaysRefusedUntilReadAgain|VolumeEjectorTests/panesLeaveADiskBeforeItsEjectedAndStayAway"
   },
   {
+    "file": "Strata/Model/Places.swift",
+    "find": "    private var isExternal: Bool { isInternal == false || isRemovable == true || isEjectable == true }",
+    "replace": "    private var isExternal: Bool { isRemovable == true || isEjectable == true }",
+    "rule": "Eject: a drive that says only that it isn't internal gets no eject button",
+    "tests": "VolumeEjectorTests/anExternalDiskCanBeEjectedEvenWhenItSaysItIsNeitherRemovableNorEjectable"
+  },
+  {
+    "file": "Strata/Model/Places.swift",
+    "find": "        guard PathSpelling.short(mount) != \"/\", isRootFileSystem != true else { return false }",
+    "replace": "        guard PathSpelling.short(mount) != \"/\" else { return false }",
+    "rule": "Eject: the startup disk is offered for ejecting",
+    "tests": "VolumeEjectorTests/anExternalDiskCanBeEjectedEvenWhenItSaysItIsNeitherRemovableNorEjectable"
+  },
+  {
+    "file": "Strata/Model/Places.swift",
+    "find": "        guard PathSpelling.short(mount) != \"/\", isRootFileSystem != true else { return false }",
+    "replace": "        guard isRootFileSystem != true else { return false }",
+    "rule": "Eject: the root mount offers an eject button when its metadata is missing",
+    "tests": "VolumeEjectorTests/theStartupMountNeverOffersEjectWhenVolumeMetadataIsIncomplete"
+  },
+  {
     "file": "Strata/Window/VolumeEjector.swift",
     "find": "        for volume in volumes where volume.isEjectable {",
     "replace": "        for volume in volumes {",
@@ -12338,16 +12479,51 @@
     "tests": "IndexSwitchTests/retiringAWorkerRemovesItsSavedIndexWithItsStaleTemporariesAndNothingBesideThem"
   },
   {
+    "file": "Strata/Index/IndexDeltaLog.swift",
+    "find": "if let batch, batch.entries.isEmpty { return }",
+    "replace": "// Fold even when the checkpoint needs no room.",
+    "rule": "Index delta transactions do no maintenance for a duplicate save",
+    "tests": "IndexTransactionTests/repeatingACheckpointLeavesPendingEditsAloneWhenTheyNeedNoMoreSpace"
+  },
+  {
+    "file": "Strata/Index/IndexDeltaLog.swift",
+    "find": "let ceiling = batch.map { Self.maximumBacklog - $0.charge } ?? 0",
+    "replace": "let ceiling = batch == nil ? 0 : Self.maximumBacklog",
+    "rule": "Index delta transactions reserve space for the whole incoming batch",
+    "tests": "IndexTransactionTests/successiveNearLimitBatchesReserveRoomBeforeAdvancingTheCheckpoint"
+  },
+  {
+    "file": "Strata/Index/IndexDeltaLog.swift",
+    "find": "private static let rowsPerFold = 256",
+    "replace": "private static let rowsPerFold = 4096",
+    "rule": "Index delta transactions keep maintenance interruptible between bounded folds",
+    "tests": "IndexDeltaTests/foldingRetiresOnlyDurableBatchesAndResumesBetweenBoundedTransactions"
+  },
+  {
+    "file": "Strata/Index/IndexDeltaLog.swift",
+    "find": "try charge(batch.charge)",
+    "replace": "try charge(0)",
+    "rule": "Index delta transactions account for all durable changes within the backlog limit",
+    "tests": "IndexDeltaTests/foldingRetiresOnlyDurableBatchesAndResumesBetweenBoundedTransactions"
+  },
+  {
+    "file": "Strata/Index/IndexPersistence.swift",
+    "find": "for edit in edits { try IndexBlockPatch.apply(edit, to: &block) }",
+    "replace": "_ = edits",
+    "rule": "Index delta transactions replay sparse file changes after reopening",
+    "tests": "IndexTransactionTests/oneEditAndRepeatedRewindsHaveBoundedWriteVolume"
+  },
+  {
     "file": "Strata/Index/IndexColumn.swift",
-    "find": "if !all {\n                for number in modified",
-    "replace": "if false {\n                for number in modified",
+    "find": "for range in modified.rangeView { try emit(range) }",
+    "replace": "// Drop the edits to previously saved entries.",
     "rule": "Index transactions persist a changed block with its event checkpoint",
     "tests": "IndexTransactionTests/oneEditAndRepeatedRewindsHaveBoundedWriteVolume"
   },
   {
     "file": "Strata/Index/IndexPersistence.swift",
-    "find": "columns.writeBlocks(all: snapshot || diverged,",
-    "replace": "columns.writeBlocks(all: true,",
+    "find": "writeRanges(all: false, wholeBlocks: false,",
+    "replace": "writeRanges(all: false, wholeBlocks: true,",
     "rule": "Index transactions never rewrite unrelated blocks or the whole database for recovery",
     "tests": "IndexTransactionTests/oneEditAndRepeatedRewindsHaveBoundedWriteVolume"
   },
@@ -12399,5 +12575,34 @@
     "replace": "if format != .plain {",
     "rule": "Index audit: retired stream formats leave unrelated SQLite sidecar names alone",
     "tests": "IndexWorkerTests/anIndexRemovesTheFilesOfFormatsNoCopyStillReadsAndNothingElse"
+  },
+  {
+    "file": "Strata/Index/IndexEventInbox.swift",
+    "rule": "Index burst regression: one project stays scoped after a quarter million replayed events",
+    "tests": "IndexRepairTests/aProjectReplayHasBoundedDiskWritesAsTheSurroundingIndexGrows",
+    "edits": [
+      {
+        "find": "        var replay = Replay.launch",
+        "replace": "        var replay = Replay.launch\n        var replayedEvents = 0"
+      },
+      {
+        "find": "                if event.invalidatesIndex {",
+        "replace": "                if state.waitingForHistory { state.replayedEvents += 1 }\n                if event.invalidatesIndex || state.replayedEvents > 250_000 {"
+      }
+    ]
+  },
+  {
+    "file": "Strata/Model/ChosenFile.swift",
+    "find": "FileIdentity.from(opened) == FileIdentity.from(named) else { return }",
+    "replace": "true else { return }",
+    "rule": "Server workflow safety preserves replaced files during failed download cleanup",
+    "tests": "FTPTests/replacedPartialAndLinkTargetsSurviveAFailedDownload"
+  },
+  {
+    "file": "Strata/Remote/RemoteFiles.swift",
+    "find": "guard removals.allSatisfy({ $0.1.server.kind != .ftp }) else { throw FTPBackend.readOnly }",
+    "replace": "// Skip the read-only batch preflight.",
+    "rule": "FTPS ownership checks an entire removal before changing anything",
+    "tests": "FTPTests/mixedDeletionRefusesFTPBeforeChangingAnEarlierSFTPItem"
   }
 ]

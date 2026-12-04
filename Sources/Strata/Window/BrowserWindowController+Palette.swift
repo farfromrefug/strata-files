@@ -119,10 +119,14 @@ extension BrowserWindowController {
     func paletteCommand(_ command: StrataCommand, title: String? = nil, subtitle: String = "",
                         shortcut: String? = nil, keywords: [String] = [], selection: [URL]? = nil) -> PaletteItem? {
         let item = command.menuItem()
+        if command.action == StrataCommand.compareSelectedFiles.action {
+            item.representedObject = SelectedFilePair(panes: panes)
+        }
         guard validateCommand(command, item: item) else { return nil }
         let image = (command.image ?? NSImage(systemSymbolName: "command", accessibilityDescription: nil) ?? NSImage())
             .withSymbolConfiguration(.init(pointSize: 15, weight: .regular)) ?? NSImage()
         let source = browser
+        let revision = source.navigationRevision
         let folder = source.targetDirectory
         let selection = selection ?? source.selectedURLs
         let results = source.isShowingResults
@@ -131,7 +135,8 @@ extension BrowserWindowController {
             guard let self, self.validateCommand(command, item: item), let target = self.commandTarget(command) else { return }
             // A palette row describes the selection it was made for. A tab/pane/folder change must not redirect it.
             if command.owner == .browser {
-                guard let source, self.browser === source, source.targetDirectory == folder, source.selectedURLs == selection,
+                guard let source, self.browser === source, source.navigationRevision == revision,
+                      source.targetDirectory == folder, source.selectedURLs == selection,
                       source.isShowingResults == results else { return }
             }
             NSApp.sendAction(command.action, to: target, from: item)
@@ -190,6 +195,7 @@ extension BrowserWindowController {
 
     private func addSelectionCommands(to commands: inout PaletteCommands) {
         guard !commands.selection.isEmpty else { return }
+        commands.add(.editRemoteFile)
         commands.add(.previewWithMacOS)
         commands.add(.toggleQuickLook, shortcut: ShortcutStore.shared.live("Space"))
         commands.add(.addToShelf)
@@ -243,6 +249,7 @@ extension BrowserWindowController {
             guard let window = self?.window else { return }
             self?.services.workspaces.saveCurrent(from: window)
         }
+        commands.add(.manageConnections, keywords: ["Servers", "Connections", "SFTP", "S3"])
         commands.add(.connectToServer, keywords: ["SMB", "Network", "Share", "Mount", "NAS", "WebDAV"])
         if window?.undoManager?.canUndo == true {
             commands.custom("undo:", String(localized: "Undo"), "arrow.uturn.backward", ShortcutStore.shared.live("⌘Z")) { [weak self] in
@@ -250,6 +257,7 @@ extension BrowserWindowController {
             }
         }
         commands.add(.showHistory)
+        commands.add(.showTransfers, keywords: ["Queue", "Progress"])
         commands.add(.toggleShelf)
         commands.add(.showSettings)
         commands.add(.showShortcuts)
@@ -270,6 +278,7 @@ extension BrowserWindowController {
                 services.workspaces.update(workspace.name, from: window)
             }
         }
+        commands.add(.compareSelectedFiles, keywords: ["Diff", "Compare", "Files"])
         commands.add(.compareImages, keywords: ["Images", "Photos", "Quick Look", "Zoom"])
         commands.add(.compareWithOtherPane, keywords: ["Sync", "Diff", "Mirror", "Synchronize", "Folders"])
         for action in ContainerControl.actions(for: browser.selectedContainers) {

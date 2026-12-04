@@ -18,10 +18,10 @@ nonisolated enum SettingsPage: String, CaseIterable, Sendable {
 
 nonisolated enum SettingID: String, CaseIterable, Sendable {
     case tags
-    case language, hiddenFiles, foldersFirst, addressBars, reopenWindows, archives, quickLook, autoplayVideoPreviews, returnKey, newWindowFolder
-    case newFileExtension, updates, verifyCopies, dockSearch, defaultFileBrowser, commandLine
+    case language, hiddenFiles, foldersFirst, addressBars, reopenWindows, archives, quickLook, autoplayVideoPreviews, returnKey, doubleClickBackground, newWindowFolder
+    case newFileExtension, updates, verifyCopies, gitIntegration, dockSearch, defaultFileBrowser, commandLine
     case indexFiles, rebuildIndex, excludedFolders, fullDiskAccess, searchSyntax, terminalApp
-    case appearance, colorTheme, windowTint, density, textSize, alternatingRows, iconPreviews, cloudRootCrumbs, shortcuts
+    case appearance, colorTheme, windowTint, density, textSize, alternatingRows, iconPreviews, cloudRootCrumbs, separateDevices, shortcuts
     case folderView, folderGrouping, folderSort, iconSize, itemInfo, folderInfo, listColumns, nameExtensions, fitColumnWidths
 
     var requiresFolder: Bool { [.folderView, .folderGrouping, .folderSort, .iconSize].contains(self) }
@@ -46,10 +46,13 @@ enum SettingsCatalog {
         entry(.quickLook, .general, "Use macOS Quick Look", "quick look quicklook system finder preview space extensions live text ocr"),
         entry(.autoplayVideoPreviews, .general, "Autoplay videos in Strata Quick Look", "autoplay automatically play video movies space preview playback"),
         entry(.returnKey, .general, "Return key", "return enter rename open keyboard"),
+        entry(.doubleClickBackground, .general, "Double-click on the background opens the enclosing folder",
+              "double click empty space background parent enclosing folder up mouse"),
         entry(.newWindowFolder, .general, "New windows open", "new windows folder home startup"),
         entry(.newFileExtension, .general, "Extension", "new file default extension txt markdown"),
         entry(.updates, .general, "Updates", "automatic updates download release"),
         entry(.verifyCopies, .general, "Verify copies", "verify copies checksum integrity copying"),
+        entry(.gitIntegration, .general, "Git integration", "git status badges branch repository version control turn off disable inspector"),
         entry(.dockSearch, .general, "Search box in the Dock", "dock search accessibility"),
         entry(.defaultFileBrowser, .general, "Open “Reveal in Finder” in Strata", "default file browser reveal finder"),
         entry(.commandLine, .general, "Command Line", "cli shell command line install strata"),
@@ -68,6 +71,7 @@ enum SettingsCatalog {
         entry(.iconPreviews, .appearance, "Show icon previews", "thumbnails icons pictures previews"),
         entry(.cloudRootCrumbs, .appearance, "Show cloud folders as their own place",
               "dropbox icloud google drive onedrive box cloud storage path bar breadcrumbs"),
+        entry(.separateDevices, .appearance, "Devices in their own section", "sidebar devices disks drives volumes locations section separate"),
         entry(.shortcuts, .shortcuts, "Shortcuts", "keyboard shortcuts key bindings hotkeys"),
         entry(.folderView, .viewOptions, "View", "folder view mode icons gallery columns use as defaults reset"),
         entry(.folderGrouping, .viewOptions, "Group By", "list icons columns folder groups file type kind"),

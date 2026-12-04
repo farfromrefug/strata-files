@@ -41,6 +41,7 @@ enum MainMenu {
             StrataCommand.newFile.menuItem(),
             .separator(),
             StrataCommand.openSelection.menuItem(),
+            StrataCommand.editRemoteFile.menuItem(),
             StrataCommand.openInTerminal.menuItem(),
             StrataCommand.askStrata.menuItem(),
             StrataCommand.showInFinder.menuItem(),
@@ -99,6 +100,7 @@ enum MainMenu {
             StrataCommand.toggleDualPane.menuItem(),
             StrataCommand.focusOtherPane.menuItem(),
             StrataCommand.compareWithOtherPane.menuItem(),
+            StrataCommand.compareSelectedFiles.menuItem(),
             StrataCommand.compareImages.menuItem(),
             .separator(),
             StrataCommand.toggleSidebar.menuItem(),
@@ -132,6 +134,7 @@ enum MainMenu {
             StrataCommand.goToFolder.menuItem(),
             StrataCommand.editLocation.menuItem(),
             StrataCommand.connectToServer.menuItem(),
+            StrataCommand.manageConnections.menuItem(),
         ])
     }
 
@@ -146,6 +149,7 @@ enum MainMenu {
             item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"),
             item("Zoom", #selector(NSWindow.performZoom(_:))),
             .separator(),
+            StrataCommand.showTransfers.menuItem(),
             StrataCommand.toggleShelf.menuItem(),
             workspaces,
             .separator(),

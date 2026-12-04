@@ -8,6 +8,7 @@ import AppKit
     var showsEditableFolder: Bool { get }
     var isShowingResults: Bool { get }
     var isShowingTrash: Bool { get }
+    var isAtBucketDirectory: Bool { get }
     var isOnServer: Bool { get }
     var serverKind: RemoteServer.Kind? { get }
     var isInsideArchive: Bool { get }
@@ -43,6 +44,11 @@ enum PaneCommandAvailability {
     private typealias Pane = BrowserViewController
 
     static func answer(for action: Selector, represented: Any?, in pane: some PaneCommandState) -> Answer {
+        if action == #selector(Pane.editRemoteFile(_:)) {
+            let entries = pane.selectedEntries
+            return Answer(isEnabled: pane.serverKind == .sftp && !pane.isLoadingFolder && !pane.isEditingText &&
+                entries.count == 1 && entries[0].isRegular && !entries[0].isSymlink && !entries[0].isAlias)
+        }
         if action == #selector(Pane.reloadFolder(_:)) {
             return Answer(isEnabled: pane.hasFolder && !pane.isShowingResults)
         }
@@ -80,6 +86,7 @@ enum PaneCommandAvailability {
 
     private static func onServer(_ action: Selector, _ pane: some PaneCommandState) -> Answer {
         let selected = pane.selectedEntries
+        if pane.isAtBucketDirectory || pane.serverKind == .ftp { return Answer(isEnabled: false) }
         // Like on this Mac: not in search results, a folder that didn't load, or Disk Usage.
         let showsFolder = pane.showsEditableFolder
         switch action {

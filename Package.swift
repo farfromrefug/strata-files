@@ -110,6 +110,7 @@ let indexSources = [
     "FSEventsStream.swift",
     "IndexChanges.swift",
     "IndexColumn.swift",
+    "IndexDeltaLog.swift",
     "IndexDatabase.swift",
     "IndexDatabaseFiles.swift",
     "IndexEventInbox.swift",
@@ -121,6 +122,7 @@ let indexSources = [
     "IndexQuietWait.swift",
     "IndexRecoveryPoints.swift",
     "IndexReconciler.swift",
+    "IndexRepair.swift",
     "IndexRefresh.swift",
     "IndexScanner.swift",
     "IndexSearch.swift",
@@ -160,6 +162,7 @@ let package = Package(
             exclude: ["Info.plist", "ArchiveService.entitlements"]
         ),
         .executableTarget(name: "StrataArchiveWorker", dependencies: ["CArchivePreview"], exclude: ["ArchiveWorker.entitlements"]),
+        .target(name: "CFTPRead", linkerSettings: [.linkedLibrary("curl")]),
         .target(name: "CTablePreview", dependencies: ["CArchiveSandbox"], linkerSettings: [.linkedLibrary("sqlite3")]),
         .executableTarget(name: "StrataTableWorker", dependencies: ["CTablePreview"]),
         .target(name: "StrataMediaProtocol"),
@@ -233,7 +236,7 @@ let package = Package(
         ),
         .target(
             name: "StrataDev",
-            dependencies: ["StrataQueue", "CNativeDrawing"],
+            dependencies: ["StrataQueue", "StrataArchives", "CNativeDrawing"],
             path: "Sources/Strata/Dev",
             swiftSettings: strataSwiftSettings
         ),
@@ -256,7 +259,7 @@ let package = Package(
         .target(
             name: "StrataFiles",
             dependencies: ["StrataSupport", "StrataModel", "StrataArchives", "StrataIndex",
-                           "StrataArchiveClient", "StrataConnections", "CNativeReaders", sqlCipher],
+                           "StrataArchiveClient", "StrataConnections", "CFTPRead", "CNativeReaders", sqlCipher],
             path: "Sources/Strata",
             exclude: ["Archives", "AI", "App", "AppUpdates", "Browser", "Connections", "Dev", "Dock", "Index", "Inspector", "main.swift",
                       "Palette", "Queue",
@@ -304,6 +307,14 @@ let package = Package(
             path: "Sources/StrataCLI",
             linkerSettings: [.linkedFramework("AppKit")]
         ),
+        // The disk-write test launches this as a child process. Linking its async main into the test bundle
+        // can replace the optimized Swift Testing runner's entry point.
+        .executableTarget(name: "StrataIndexReplayCheck", dependencies: ["StrataIndex", "StrataModel", "StrataSupport", "IndexBenchMetrics"],
+                          path: "Tests/Benchmarks/IndexReplay", swiftSettings: strataSwiftSettings),
+        .target(name: "CIndexWriteTrace", dependencies: [sqlCipher], path: "benchmarks/index-writes/Trace"),
+        .target(name: "IndexBenchMetrics", dependencies: ["CIndexWriteTrace"], path: "benchmarks/index-writes/Metrics", swiftSettings: strataSwiftSettings),
+        .executableTarget(name: "StrataIndexWriteBench", dependencies: ["StrataIndex", "StrataModel", "StrataSupport", "IndexBenchMetrics", sqlCipher],
+                          path: "benchmarks/index-writes/Sources", swiftSettings: strataSwiftSettings + [.unsafeFlags(["-Xcc", "-DSQLITE_HAS_CODEC"])]),
         .executableTarget(name: "StrataResourceCheck", dependencies: ["StrataPreviews", "StrataTheme", "StrataSupport"],
                           swiftSettings: strataSwiftSettings),
         .target(name: "CPreviewTextTestSupport", dependencies: ["CPreviewText"], path: "Tests/CPreviewTextTestSupport",

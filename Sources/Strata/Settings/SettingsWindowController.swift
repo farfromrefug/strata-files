@@ -195,6 +195,10 @@ private struct GeneralSettings: View {
                     Text("Renames the selection (like Finder)").tag(false)
                     Text("Opens the selection").tag(true)
                 }.settingAnchor(.returnKey)
+                PrefToggle(title: "Double-click on the background opens the enclosing folder",
+                           caption: "Like ⌘↑. A double-click beside the items in List, Icons and Gallery goes up one folder.",
+                           get: { preferences.doubleClickBackgroundOpensParent },
+                           set: { preferences.doubleClickBackgroundOpensParent = $0 }).settingAnchor(.doubleClickBackground)
                 NewWindowFolderSettings(preferences: preferences).settingAnchor(.newWindowFolder)
             }
             Section("New Files") {
@@ -205,6 +209,11 @@ private struct GeneralSettings: View {
                 PrefToggle(title: "Verify copies",
                            caption: "Reads every copied file back and compares it with the original. Slower, but catches failing disks and cables.",
                            get: { Prefs.shared.verifyCopies }, set: { Prefs.shared.verifyCopies = $0 }).settingAnchor(.verifyCopies)
+            }
+            Section("Git") {
+                PrefToggle(title: "Git integration",
+                           caption: "Shows each file’s status, the branch in the path bar and the Git card in the inspector. Turned off, Strata never runs git, and project cleanup offers nothing, since it can’t tell what git tracks.",
+                           get: { preferences.gitIntegration }, set: { preferences.gitIntegration = $0 }).settingAnchor(.gitIntegration)
             }
             Section("Dock") {
                 PrefToggle(title: "Search box in the Dock",
